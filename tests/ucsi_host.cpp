@@ -107,5 +107,23 @@ int main() {
         run(u, p, ucsi_read_request(out), out);
         assert(u.connection_generation == before + 1);
     }
+    // DisplayPort Alt-Mode partner flags, power opmode/direction decoding, and clean zeroing on disconnect.
+    {
+        Ppm p; p.buffer = 48;
+        // Connected UFP dock with ALT_MODE (bit 22), PD power opmode (3 << 16), provider direction (1 << 20), USB=0.
+        p.status = 3u << 16 | 1u << 19 | 1u << 20 | (uint32_t)kUcsiPartnerFlagAltMode << 21 | (uint32_t)kUcsiPartnerCableUfp << 29;
+        QcomUcsi u; uint8_t out[QCOM_UCSI_MAX_MESSAGE], ind[12] = {};
+        ucsi_put32(ind, QCOM_UCSI_OWNER); ucsi_put32(ind + 4, 2); ucsi_put32(ind + 8, kUcsiOpNotify);
+        run(u, p, ucsi_start(&u, out), out);
+        assert(u.state == kUcsiReady && u.status_valid && u.connected);
+        assert(u.usb == 0 && u.alt_mode == 1 && u.pwr_opmode == 3 && u.pwr_direction == 1);
+        assert(u.partner == kUcsiPartnerCableUfp && u.partner_flags == kUcsiPartnerFlagAltMode);
+        // Disconnect even if stale upper partner bits remain in status word: all decoded partner fields must clear.
+        p.pending = 1u << 1;
+        p.status &= ~(1u << 19);
+        run(u, p, ucsi_receive(&u, ind, sizeof ind, out), out);
+        assert(!u.connected && u.usb == 0 && u.alt_mode == 0 && u.partner == 0);
+        assert(u.pwr_opmode == 0 && u.pwr_direction == 0 && u.partner_flags == 0);
+    }
     puts("PASS");
 }
