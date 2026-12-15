@@ -19,6 +19,10 @@ In host mode the device stack asks for no power. The xHCI subclass keeps the con
 - `qcom_dwc3_bring_up()`, `qcom_dwc3_publish()`: called by the board's USB probe.
 - `qcom_dwc3_vbus(int)`: the charger's online value.
 - `qcom_ucsi_start()`, `qcom_ucsi_receive()`, `qcom_ucsi_tick()`, `qcom_ucsi_polling()`: UCSI over the charger's GLINK channel.
+- `qcom_ucsi_request_data_host()`, `qcom_ucsi_data_host()`, `qcom_ucsi_connection()`: data-role request and connector status / attachment generation.
+- `qcom_dwc3_set_role_mode()`, `qcom_dwc3_get_role_mode()`: runtime or boot-arg role override (`-1` auto, `0` off, `1` device, `2` host).
+- `qcom_dwc3_sleep_quiesce()`, `qcom_dwc3_wake_resume()`: synchronize role transitions across platform sleep and recover flipped cables or xHCI errors on wake.
+- `qcom_dwc3_format_diag()`: format bounded one-line USB Type-C, SuperSpeed orientation, UCSI Alt-Mode and sleep/wake diagnostics.
 - Boot argument `usb`: 1 runs the driver, 2 adds register sampling, 3 also takes the controller off the bus and back once.
 - Boot arguments `usb-host=<s>` and `usb-back=<s>`: force host mode after a delay, then return to the cable's role.
 - `native_usb_stats`: the `[usb]` rows of the boot log (`log-sys=1`).

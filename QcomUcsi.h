@@ -21,7 +21,18 @@ enum QcomUcsiState {
     kUcsiIdleOff, kUcsiFirstRead, kUcsiClearing, kUcsiResetting, kUcsiEnabling, kUcsiAckEnable, kUcsiAskStatus, kUcsiAckStatus, kUcsiAckChangeSent, kUcsiReady,
     kUcsiSetDataHost, kUcsiAckDataHost, kUcsiFailed
 };
-enum {kUcsiPartnerDfp = 1, kUcsiPartnerUfp = 2, kUcsiPartnerCableUfp = 4};
+enum {
+    kUcsiPartnerDfp = 1,
+    kUcsiPartnerUfp = 2,
+    kUcsiPartnerCableNoUfp = 3,
+    kUcsiPartnerCableUfp = 4,
+    kUcsiPartnerDebug = 5,
+    kUcsiPartnerAudio = 6
+};
+enum {
+    kUcsiPartnerFlagUsb = 1 << 0,      /* UCSI_CONSTAT_PARTNER_FLAG_USB (bit 21) */
+    kUcsiPartnerFlagAltMode = 1 << 1   /* UCSI_CONSTAT_PARTNER_FLAG_ALT_MODE (bit 22, e.g. DisplayPort) */
+};
 enum {kUcsiPollMs = 20, kUcsiPollsPerCommand = 250};   /* UCSI_TIMEOUT_MS is 10 s in Linux; 5 s here, as its GLINK wait */
 struct QcomUcsi {
     int state;
@@ -29,6 +40,7 @@ struct QcomUcsi {
     int change_pending, change_read;   /* a connector change seen; its status was read and the change waits for its acknowledge */
     int connected, partner, usb, status_valid;   /* the last GET_CONNECTOR_STATUS */
     int data_host_requested, data_host_error, connect_change_latched;
+    int alt_mode, pwr_opmode, pwr_direction, partner_flags;
 };
 static inline void ucsi_put32(uint8_t *p, uint32_t v) {p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);}
 static inline uint32_t ucsi_get32(const uint8_t *p) {return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;}
@@ -92,10 +104,24 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
             if (connect_change) u->connect_change_latched = 1;
             u->status = status;
             u->connected = connected;
-            u->usb = (status >> 21) & 1;
-            u->partner = (int)(status >> 29);
+            if (connected) {
+                u->pwr_opmode = (int)((status >> 16) & 7u);
+                u->pwr_direction = (int)((status >> 20) & 1u);
+                u->partner_flags = (int)((status >> 21) & 0xffu);
+                u->usb = (u->partner_flags & kUcsiPartnerFlagUsb) != 0;
+                u->alt_mode = (u->partner_flags & kUcsiPartnerFlagAltMode) != 0;
+                u->partner = (int)(status >> 29);
+            } else {
+                u->pwr_opmode = 0;
+                u->pwr_direction = 0;
+                u->partner_flags = 0;
+                u->usb = 0;
+                u->alt_mode = 0;
+                u->partner = 0;
+                u->data_host_requested = 0;
+                u->data_host_error = 0;
+            }
             u->status_valid = 1;
-            if (!u->connected) {u->data_host_requested = 0; u->data_host_error = 0;}
             return ucsi_command(u, kUcsiAckStatus, out, kUcsiAckCommand);
         }
         break;

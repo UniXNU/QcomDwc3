@@ -9,6 +9,7 @@
 #include "QcomQmpUsb3.h"
 #include "GeniI2c.h"
 #include "QcomUcsi.h"
+#include "QcomUsbPolicy.h"
 #include "QcomRpmh.h"
 #include "AppsSmmuLock.h"
 #include <IOKit/IOLib.h>
@@ -42,7 +43,7 @@ constexpr uint64_t kCore = 0x0a600000, kAppleWindow = kCore + 0xc000, kQscratch 
 constexpr uint32_t kCmdDbSize = 0x20000, kIrq = 133 + 32, kSid = 0x40;
 constexpr unsigned kOwnedTcs = 2;   // shared with the microphone rail under the same lock
 struct Region {IOMemoryMap *map; volatile uint32_t *va;};
-Region gGcc, gScratch, gPhy, gTcsrMap;
+Region gGcc, gScratch, gPhy, gTcsrMap, gGlobals, gXhciRegs;
 bool gSuperSpeed;
 void stage(int value) {native_usb_stats[0] = (uint32_t)value;}
 bool mapRegion(Region &r, uint64_t pa, uint64_t bytes) {
@@ -52,7 +53,28 @@ bool mapRegion(Region &r, uint64_t pa, uint64_t bytes) {
     r.va = r.map ? reinterpret_cast<volatile uint32_t *>(r.map->getVirtualAddress()) : nullptr;
     return r.va != nullptr;
 }
-void barrier() {__asm__ volatile("dsb sy" ::: "memory");}
+void dmbIsh() {
+#if defined(__aarch64__)
+    __asm__ volatile("dmb ish" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+void barrier() {
+#if defined(__aarch64__)
+    __asm__ volatile("dsb sy" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+void cleanCacheLine(uintptr_t at) {
+#if defined(__aarch64__)
+    __asm__ volatile("dc cvac, %0" :: "r"(at) : "memory");
+#else
+    (void)at;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
 bool waitBits(volatile uint32_t *reg, uint32_t mask, uint32_t value, unsigned ms) {
     for (unsigned i = 0; i < ms * 10; ++i) {
         if ((*reg & mask) == value) return true;
@@ -212,13 +234,17 @@ void phyInit() {
         barrier();
     }
 }
-// dwc3_qcom_select_utmi_clk: no PIPE clock until the QMP PHY runs.
-void selectUtmiClock() {
+// dwc3_qcom_select_utmi_clk / select_pipe_clk: glitch-free QSCRATCH_GENERAL_CFG (+0x08) clock mux switch.
+void selectClock(bool utmi) {
     volatile uint32_t *cfg = gScratch.va + 0x8 / 4;
-    *cfg = *cfg | 1u << 8; barrier(); IOSleep(1);
-    *cfg = *cfg | 1u | 1u << 3; barrier(); IOSleep(1);
-    *cfg = *cfg & ~(1u << 8); barrier();
+    uint32_t steps[3];
+    qusb_qscratch_clock_steps(*cfg, utmi ? 1 : 0, steps);
+    *cfg = steps[0]; barrier(); IOSleep(1);
+    *cfg = steps[1]; barrier(); IOSleep(1);
+    *cfg = steps[2]; barrier();
 }
+void selectUtmiClock() {selectClock(true);}
+void selectPipeClock() {selectClock(false);}
 void vbusOverride(bool on) {
     volatile uint32_t *ss = gScratch.va + 0x30 / 4, *hs = gScratch.va + 0x10 / 4;
     const uint32_t ssBits = 1u << 24, hsBits = 1u << 20 | 1u << 28;
@@ -252,9 +278,13 @@ bool retimerWrite(GeniI2c *bus, volatile uint32_t *se, uint8_t reg, uint8_t valu
 }
 bool retimerInit(bool reverse) {
     Region tlmm = {}, engine = {};
+    auto releaseMaps = [&]() {
+        if (engine.map) engine.map->release();
+        if (tlmm.map) tlmm.map->release();
+    };
     bool ok = mapRegion(tlmm, 0xf100000, 0x30000) && mapRegion(engine, 0xa80000, 0x4000);
     native_usb_stats[32] = 1u << 16;
-    if (!ok) return false;
+    if (!ok) {releaseMaps(); return false;}
     // Reset released, then wait out the part's start (Linux: 20 ms).
     tlmm.va[(7 * 0x1000 + 4) / 4] = 1u << 1; barrier();
     tlmm.va[(7 * 0x1000) / 4] = 1u << 9; barrier();
@@ -271,7 +301,7 @@ bool retimerInit(bool reverse) {
         const uint32_t cfg = gGcc.va[(0x18010 + 0x1c + 4 * i) / 4];
         if (((cfg >> 8) & 7u) == 0 && (cfg & 31u) <= 1) level = i;
     }
-    if (level == 8) {native_usb_stats[32] = 9u << 16; return false;}
+    if (level == 8) {native_usb_stats[32] = 9u << 16; releaseMaps(); return false;}
     se[0x28 / 4] = se[0x28 / 4] | 0x7fu;                                        // CGC
     se[0xe30 / 4] = se[0xe30 / 4] | 0xfu;                                       // DMA clock gating
     se[0x24 / 4] = 0x7fu;                                                       // output control
@@ -285,10 +315,14 @@ bool retimerInit(bool reverse) {
     static GeniI2c bus;
     const GeniIo io = {i2cRead, i2cWrite, const_cast<uint32_t *>(engine.va)};
     uint32_t config = 0;
-    if (geni_i2c_prepare(&bus, &io, 0x28, &config)) {native_usb_stats[32] = 3u << 16 | (config >> 24); return false;}
+    if (geni_i2c_prepare(&bus, &io, 0x28, &config)) {native_usb_stats[32] = 3u << 16 | (config >> 24); releaseMaps(); return false;}
     uint32_t id = 0;
     for (unsigned i = 0; i < 2; ++i) {
-        if (geni_i2c_start_read(&bus, (uint8_t)(0xac + i)) || !i2cFinish(&bus, engine.va)) {native_usb_stats[32] = (4u + i) << 16; return false;}
+        if (geni_i2c_start_read(&bus, (uint8_t)(0xac + i)) || !i2cFinish(&bus, engine.va)) {
+            native_usb_stats[32] = (4u + i) << 16;
+            releaseMaps();
+            return false;
+        }
         id |= (uint32_t)bus.data << (8 * i);
     }
     native_usb_stats[32] = 6u << 16 | id;
@@ -301,6 +335,7 @@ bool retimerInit(bool reverse) {
     for (const auto &row : table) ok = ok && retimerWrite(&bus, engine.va, row[0], row[1]);
     ok = ok && retimerWrite(&bus, engine.va, 0x40, reverse ? 0xd0 : 0xc0);
     native_usb_stats[32] = (ok ? 7u : 8u) << 16 | id;
+    releaseMaps();
     return ok;
 }
 // QMP USB3/DP combo PHY at 0x88e8000 in USB 3 only mode: qmp_combo_com_init and qmp_combo_usb_power_on.
@@ -310,12 +345,18 @@ bool qmpInit(bool reverse) {
     volatile uint8_t *base = reinterpret_cast<volatile uint8_t *>(phy.va);
     auto rd = [&](uint32_t o) {return *reinterpret_cast<volatile uint32_t *>(base + o);};
     auto wr = [&](uint32_t o, uint32_t v) {*reinterpret_cast<volatile uint32_t *>(base + o) = v; barrier();};
+    // Park PIPE clock mux on XO and hold DWC3 PIPE3 PHYSoftRst before pulsing QMP PHY BCR resets on hot-plug flips.
+    if (gGlobals.va) {gGlobals.va[0x2c0 / 4] = gGlobals.va[0x2c0 / 4] | QUSB_PIPECTL_PHY_SOFTRST; barrier();}
+    sm8550_gcc_update32(gGcc.va + 0x3906c / 4, QUSB_GCC_PIPE_SRC_MASK, QUSB_GCC_PIPE_SRC_XO);
+    IODelay(10);
     volatile uint32_t *reset = gGcc.va + 0x50000 / 4, *common = gGcc.va + 0x50008 / 4;
     *reset = *reset | 1u; *common = *common | 1u; barrier(); IODelay(20);
     *reset = *reset & ~1u; *common = *common & ~1u; barrier();
-    if (!rcg(0x39070, 0) || !branch(0x39060) || !branch(0x39064)) return false;
-    sm8550_gcc_update32(gGcc.va + 0x3906c / 4, 3u, 0);                          // the pipe clock comes from the PHY
-    sm8550_gcc_update32(gGcc.va + 0x39068 / 4, 0, 1u);
+    if (!rcg(0x39070, 0) || !branch(0x39060) || !branch(0x39064)) {
+        if (gGlobals.va) {gGlobals.va[0x2c0 / 4] = gGlobals.va[0x2c0 / 4] & ~QUSB_PIPECTL_PHY_SOFTRST; barrier();}
+        phy.map->release();
+        return false;
+    }
     wr(kQmpComPower, rd(kQmpComPower) | 1u);
     wr(kQmpComResetOvrd, rd(kQmpComResetOvrd) | 0xfu);
     wr(kQmpComTypec, 1u << 1 | (reverse ? 1u : 0));                             // software port select
@@ -327,19 +368,36 @@ bool qmpInit(bool reverse) {
     for (const auto &w : kQmpUsb3Init) wr(w.offset, w.value);
     wr(kQmpReset, rd(kQmpReset) & ~1u);
     wr(kQmpStart, rd(kQmpStart) | 3u);
+    sm8550_gcc_update32(gGcc.va + 0x3906c / 4, QUSB_GCC_PIPE_SRC_MASK, QUSB_GCC_PIPE_SRC_PHY); // the pipe clock comes from the PHY
+    sm8550_gcc_update32(gGcc.va + 0x39068 / 4, 0, 1u);
     bool ok = false;
     for (unsigned i = 0; i < 1000 && !ok; ++i) {ok = !(rd(kQmpStatus) & 1u << 6); if (!ok) IODelay(200);}
     native_usb_stats[33] = rd(kQmpStatus);
+    if (gGlobals.va) {
+        gGlobals.va[0x2c0 / 4] = gGlobals.va[0x2c0 / 4] & ~(QUSB_PIPECTL_PHY_SOFTRST | QUSB_PIPECTL_SUSPHY);
+        barrier();
+    }
+    phy.map->release();
     return ok;
 }
-// The USB 3 path, or false for USB 2 only with the UTMI clock in place of the PIPE clock (a USB 2 cable still works on the former).
-bool superSpeedInit() {
+bool readOrientationGpio(uint32_t *reverseOut) {
     Region tlmm = {};
     if (!mapRegion(tlmm, 0xf100000, 0x10000)) return false;
-    const bool reverse = tlmm.va[(11 * 0x1000 + 4) / 4] & 1u;                   // orientation-gpios, tlmm 11, active high
-    native_usb_stats[34] = reverse;
+    const uint32_t reverse = tlmm.va[(11 * 0x1000 + 4) / 4] & 1u;               // orientation-gpios, tlmm 11, active high
     tlmm.map->release();
+    *reverseOut = reverse;
+    return true;
+}
+bool superSpeedInitFor(bool reverse) {
+    native_usb_stats[34] = reverse ? 1u : 0u;
     return retimerInit(reverse) && qmpInit(reverse);
+}
+// The USB 3 path, or false for USB 2 only with the UTMI clock in place of the PIPE clock (a USB 2 cable still works on the former).
+bool superSpeedInit(uint32_t *sampledReverse = nullptr) {
+    uint32_t reverse = 0;
+    if (!readOrientationGpio(&reverse)) return false;
+    if (sampledReverse) *sampledReverse = reverse;
+    return superSpeedInitFor(reverse != 0);
 }
 Region gSmmu;
 // Apple's controller driver does no cache maintenance: Apple's fabric is coherent. Here coherence comes from the SMMU's output
@@ -385,7 +443,7 @@ bool smmuIdentity() {
     // T0SZ 28: 64 GiB, the walk starts at level 1. Blocks: AF, inner shareable, AP unprivileged read/write, attribute 0. Below 2 GiB
     // there is no DRAM, and a stray access should fault.
     for (uint64_t i = 2; i < 64; ++i) table[i] = i << 30 | 1ull << 10 | 3ull << 8 | 1ull << 6 | 1ull;
-    for (uintptr_t at = reinterpret_cast<uintptr_t>(table); at < reinterpret_cast<uintptr_t>(table) + 4096; at += 64) __asm__ volatile("dc cvac, %0" :: "r"(at) : "memory");
+    for (uintptr_t at = reinterpret_cast<uintptr_t>(table); at < reinterpret_cast<uintptr_t>(table) + 4096; at += 64) cleanCacheLine(at);
     barrier();
     const uint64_t tablePa = gSmmuTable->getPhysicalSegment(0, nullptr, 0);
     volatile uint32_t *cb = gSmmu.va + (pages + bank) * 1024;
@@ -438,7 +496,7 @@ public:
     static void route(QcomDwc3Nub *nub) {
         armcpu_spi_mask(kIrq, true);
         gActiveNub = nub;
-        __asm__ volatile("dmb ish" ::: "memory");
+        dmbIsh();
         if (nub) nub->unmask();
     }
     IOReturn getInterruptType(int source, int *type) override {
@@ -450,7 +508,7 @@ public:
         if (source != 0 || !handler) return kIOReturnNoInterrupt;
         if (action) return kIOReturnNoResources;
         target = owner; refcon = context; action = handler; enabled = false;
-        __asm__ volatile("dmb ish" ::: "memory");
+        dmbIsh();
         if (!gLineAttached) {
             if (armcpu_spi_attach(kIrq, false, primary, nullptr, nullptr, nullptr) != kIOReturnSuccess) {action = nullptr; return kIOReturnNoResources;}
             gLineAttached = true;
@@ -572,6 +630,8 @@ public:
 };
 OSDefineMetaClassAndStructors(QcomDwc3Xhci, AppleUSBXHCI)
 
+QusbPolicyState gPolicy = {QUSB_MODE_AUTO, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+
 namespace {
 bool bringUp() {
     stage(1);
@@ -591,8 +651,10 @@ bool bringUp() {
     stage(7);
     phyInit();
     IOSleep(2);
-    gSuperSpeed = superSpeedInit();
+    uint32_t bootReverse = 0;
+    gSuperSpeed = superSpeedInit(&bootReverse);
     if (!gSuperSpeed) selectUtmiClock();
+    qusb_policy_record_boot_phy(&gPolicy, gSuperSpeed ? 1 : 0, bootReverse);
     stage(8);
     Region window = {};
     if (!mapRegion(window, kAppleWindow, 0x1000)) {stage(-8); return false;}
@@ -609,10 +671,11 @@ int gVbusOn = -1, gVbusApplied = -1;
 QcomUcsi gUcsi;
 // One role at a time, changed on one thread: the system's start and stop paths block, and the battery work loop reports the cable.
 enum Role {kRoleNone, kRoleDevice, kRoleHost};
+static_assert((int)kRoleNone == (int)QUSB_ROLE_NONE && (int)kRoleDevice == (int)QUSB_ROLE_DEVICE && (int)kRoleHost == (int)QUSB_ROLE_HOST,
+              "Role matches QusbRole");
 IOLock *gRoleLock;
 int gRoleWanted, gRoleApplied, gCoreRole = kRoleDevice;
-bool gForceHost;
-Region gGlobals, gXhciRegs;
+bool gForceHost, gRoleBusy;
 QcomDwc3Nub *gDeviceNub, *gHostNub;
 QcomDwc3Xhci *gHost;
 void wantRole(int role) {
@@ -622,18 +685,18 @@ void wantRole(int role) {
     IOLockWakeup(gRoleLock, &gRoleWanted, false);
     IOLockUnlock(gRoleLock);
 }
-// What is known now, by ucsi_partner_change: the port manager when it answered, which tells a USB host from a charger and a peripheral; the
-// charger firmware's online value until then, or if UCSI does not come up.
+int computeDesiredRole() {
+    return qusb_resolve_role(&gPolicy, gForceHost ? 1 : 0, gVbusOn, gUcsi.status_valid, gUcsi.connected,
+                             gUcsi.partner, gUcsi.usb, gUcsi.alt_mode);
+}
+// What is known now, by ucsi_partner_change: the port manager when it answered, which tells a USB host from a charger and a peripheral
+// (and keeps USB 2.0 host active on DisplayPort Alt-Mode docks); the charger firmware's online value until then, or if UCSI does not come up.
 void cableChanged() {
-    int role = gVbusOn > 0 ? kRoleDevice : kRoleNone;
-    if (gUcsi.status_valid) {
-        role = kRoleNone;
-        if (gUcsi.connected && gUcsi.usb) {
-            if (gUcsi.partner == kUcsiPartnerDfp) role = kRoleDevice;
-            else if (gUcsi.partner == kUcsiPartnerUfp || gUcsi.partner == kUcsiPartnerCableUfp) role = kRoleHost;
-        }
-    }
-    wantRole(gForceHost ? kRoleHost : role);
+    if (!gRoleLock) return;
+    IOLockLock(gRoleLock);
+    gRoleWanted = computeDesiredRole();
+    IOLockWakeup(gRoleLock, &gRoleWanted, false);
+    IOLockUnlock(gRoleLock);
 }
 void forceHostThread(void *seconds, wait_result_t) {
     IOSleep((uint32_t)reinterpret_cast<uintptr_t>(seconds) * 1000);
@@ -662,9 +725,9 @@ void leaveRole(int role) {
         QcomDwc3Nub::route(nullptr);
     }
 }
-// __dwc3_set_mode: a core soft reset between the roles, then the port capability.
-void setCoreRole(int role) {
-    if (gCoreRole == role) return;
+// __dwc3_set_mode: a core soft reset between the roles (or after a SuperSpeed PHY / clock-mux change on the same role), then the port capability.
+void setCoreRole(int role, bool forceReset = false) {
+    if (gCoreRole == role && !forceReset) return;
     volatile uint32_t *gctl = gGlobals.va + 0x110 / 4;
     QcomDwc3Nub::route(nullptr);
     *gctl = *gctl | 1u << 11;
@@ -681,17 +744,6 @@ void setCoreRole(int role) {
     gCoreRole = role;
     gDeviceStackAllowed = role == kRoleDevice;
     repeater(false, role == kRoleHost);
-}
-// qmp_combo_typec_switch_set and ps5169: the lanes follow the plug. The GPIO means something once a cable is in.
-void followOrientation() {
-    Region tlmm = {};
-    if (!mapRegion(tlmm, 0xf100000, 0x10000)) return;
-    const uint32_t reverse = tlmm.va[(11 * 0x1000 + 4) / 4] & 1u;
-    tlmm.map->release();
-    if (gSuperSpeed && reverse != native_usb_stats[34]) {
-        gSuperSpeed = superSpeedInit();
-        if (!gSuperSpeed) selectUtmiClock();
-    }
 }
 void enterHost() {
     QcomDwc3Nub *nub = OSTypeAlloc(QcomDwc3Nub);
@@ -723,12 +775,29 @@ void enterHost() {
 }
 void enterRole(int role) {
     if (role == kRoleNone) return;
-    followOrientation();
-    setCoreRole(role);
+    // qmp_combo_typec_switch_set and ps5169: follow the live Type-C orientation GPIO, self-heal SuperSpeed after transient
+    // failures, and preserve 4-lane DisplayPort Alt-Mode when UCSI flags ALT_MODE without USB3 lanes.
+    uint32_t reverse = gPolicy.applied_reverse;
+    const bool gpioOk = readOrientationGpio(&reverse);
+    if (gpioOk) native_usb_stats[34] = reverse;
+    IOLockLock(gRoleLock);
+    const QusbPhyPlan plan = qusb_plan_enter_role(&gPolicy, role, reverse, gUcsi.status_valid,
+                                                  gUcsi.connected, gUcsi.usb, gUcsi.alt_mode);
+    IOLockUnlock(gRoleLock);
+    bool ssOk = false;
+    if (plan.phy_op == QUSB_PHY_REINIT_SS) ssOk = gpioOk && superSpeedInitFor(plan.target_reverse != 0);
+    IOLockLock(gRoleLock);
+    const QusbPhyCommit commit = qusb_commit_phy_result(&gPolicy, &plan, ssOk ? 1 : 0, gCoreRole == role ? 1 : 0);
+    gSuperSpeed = gPolicy.ss_active != 0;
+    IOLockUnlock(gRoleLock);
+    if (commit.select_utmi) selectUtmiClock();
+    if (commit.select_pipe) selectPipeClock();
+    setCoreRole(role, commit.force_core_reset != 0);
     if (role == kRoleHost) {
         vbusOverride(false);
         enterHost();
     } else {
+        gDeviceStackAllowed = true;
         QcomDwc3Nub::route(gDeviceNub);
         // A USB host on the cable: lockdownd's launch event, then the family goes on the bus when configd's description arrives.
         IOService::getResourceService()->setProperty("AppleUSBCableType", "USBHost");
@@ -760,26 +829,116 @@ void hostStats() {
 void roleThread(void *, wait_result_t) {
     for (;;) {
         IOLockLock(gRoleLock);
-        while (gRoleWanted == gRoleApplied) {
-            if (gRoleApplied != kRoleHost) IOLockSleep(gRoleLock, &gRoleWanted, THREAD_UNINT);
+        while (gPolicy.sleeping || (gRoleWanted == gRoleApplied && !gPolicy.wake_rebounce)) {
+            if (gRoleApplied != kRoleHost || gPolicy.sleeping) IOLockSleep(gRoleLock, &gRoleWanted, THREAD_UNINT);
             else {
                 uint64_t deadline;
                 clock_interval_to_deadline(1, kSecondScale, &deadline);
                 IOLockSleepDeadline(gRoleLock, &gRoleWanted, deadline, THREAD_UNINT);
-                hostStats();
+                if (!gPolicy.sleeping) hostStats();
             }
         }
         const int role = gRoleWanted;
+        const bool rebounce = gPolicy.wake_rebounce != 0;
+        gPolicy.wake_rebounce = 0;
+        gRoleBusy = true;
         IOLockUnlock(gRoleLock);
-        if (role == kRoleHost) gDeviceStackAllowed = false;
-        leaveRole(gRoleApplied);
-        gRoleApplied = kRoleNone;
-        enterRole(role);
-        gRoleApplied = role;
+        if (role == kRoleHost || (rebounce && gRoleApplied == kRoleDevice)) gDeviceStackAllowed = false;
+        if (gRoleApplied != kRoleNone && (gRoleApplied != role || rebounce)) {
+            leaveRole(gRoleApplied);
+            gRoleApplied = kRoleNone;
+        }
+        if (gRoleApplied != role) {
+            enterRole(role);
+            gRoleApplied = role;
+        } else if (role != kRoleNone) {
+            gDeviceStackAllowed = (role == kRoleDevice);
+        }
         native_usb_stats[44] = (uint32_t)role | (uint32_t)gRoleWanted << 8 | (uint32_t)gCoreRole << 16;
         native_usb_stats[45] = native_usb_stats[45] + 1;
         native_usb_stats[35] = ((native_usb_stats[35] & 0xffffu) + 1) | (uint32_t)(role == kRoleDevice) << 16;
+        IOLockLock(gRoleLock);
+        gRoleBusy = false;
+        IOLockWakeup(gRoleLock, &gRoleBusy, false);
+        IOLockUnlock(gRoleLock);
     }
+}
+extern "C" int qcom_dwc3_set_role_mode(int mode) {
+    if (!qusb_mode_valid(mode)) return 22;   // EINVAL
+    if (!gRoleLock) {
+        __atomic_store_n(&gPolicy.role_mode, mode, __ATOMIC_RELEASE);
+        return 0;
+    }
+    IOLockLock(gRoleLock);
+    gPolicy.role_mode = mode;
+    gRoleWanted = computeDesiredRole();
+    IOLockWakeup(gRoleLock, &gRoleWanted, false);
+    IOLockUnlock(gRoleLock);
+    return 0;
+}
+extern "C" int qcom_dwc3_get_role_mode(void) {
+    if (native_usb_stats[0] == 0) return -2;
+    return __atomic_load_n(&gPolicy.role_mode, __ATOMIC_ACQUIRE);
+}
+extern "C" void qcom_dwc3_sleep_quiesce(void) {
+    if (!gRoleLock) return;
+    IOLockLock(gRoleLock);
+    qusb_policy_sleep_enter(&gPolicy, gUcsi.connection_generation);
+    uint64_t deadline;
+    clock_interval_to_deadline(1500, kMillisecondScale, &deadline);
+    while (gRoleBusy && mach_absolute_time() < deadline) IOLockSleepDeadline(gRoleLock, &gRoleBusy, deadline, THREAD_UNINT);
+    IOLockUnlock(gRoleLock);
+}
+extern "C" void qcom_dwc3_wake_resume(void) {
+    if (!gRoleLock) return;
+    uint32_t reverse = gPolicy.applied_reverse;
+    readOrientationGpio(&reverse);
+    uint32_t usbsts = 0;
+    if (gRoleApplied == kRoleHost && gXhciRegs.va) {
+        const uint32_t cap = gXhciRegs.va[0];
+        usbsts = (gXhciRegs.va + (cap & 0xffu) / 4)[1];
+    }
+    IOLockLock(gRoleLock);
+    const int target = computeDesiredRole();
+    const int wantsSs = qusb_wants_superspeed(&gPolicy, gUcsi.status_valid, gUcsi.connected, gUcsi.usb, gUcsi.alt_mode);
+    (void)qusb_policy_wake_check(&gPolicy, gRoleApplied, target, reverse, gUcsi.connection_generation, wantsSs, usbsts);
+    gRoleWanted = target;
+    IOLockWakeup(gRoleLock, &gRoleWanted, false);
+    IOLockUnlock(gRoleLock);
+}
+extern "C" unsigned qcom_dwc3_format_diag(char *buf, unsigned size) {
+    if (!buf || size < 2 || native_usb_stats[0] == 0) return 0;
+    QusbDiagSnapshot snap = {};
+    if (gRoleLock) IOLockLock(gRoleLock);
+    snap.stage = (int32_t)native_usb_stats[0];
+    snap.applied_role = gRoleApplied;
+    snap.wanted_role = gRoleWanted;
+    snap.core_role = gCoreRole;
+    snap.role_mode = gPolicy.role_mode;
+    snap.ss_active = gPolicy.ss_active;
+    snap.dp_alt_utmi_hold = gPolicy.dp_alt_utmi_hold;
+    snap.applied_reverse = gPolicy.applied_reverse;
+    snap.ucsi_state = (uint8_t)gUcsi.state;
+    snap.ucsi_connected = (uint8_t)(gUcsi.status_valid && gUcsi.connected);
+    snap.ucsi_partner = (uint8_t)gUcsi.partner;
+    snap.ucsi_usb = (uint8_t)gUcsi.usb;
+    snap.ucsi_alt_mode = (uint8_t)gUcsi.alt_mode;
+    snap.ucsi_pwr_opmode = (uint8_t)gUcsi.pwr_opmode;
+    snap.ucsi_pwr_direction = (uint8_t)gUcsi.pwr_direction;
+    snap.ucsi_generation = gUcsi.connection_generation;
+    snap.orientation_flips = gPolicy.orientation_flips;
+    snap.ss_reinits = gPolicy.ss_reinits;
+    snap.ss_recoveries = gPolicy.ss_recoveries;
+    snap.ss_fallbacks = gPolicy.ss_fallbacks;
+    snap.core_resyncs = gPolicy.core_resyncs;
+    snap.altmode_holds = gPolicy.altmode_holds;
+    snap.xhci_devices = native_usb_stats[52];
+    snap.xhci_last_vid_pid = native_usb_stats[53];
+    snap.sleep_entries = gPolicy.sleep_entries;
+    snap.wake_resumes = gPolicy.wake_resumes;
+    snap.wake_rebounces = gPolicy.wake_rebounces;
+    if (gRoleLock) IOLockUnlock(gRoleLock);
+    return qusb_format_diag(&snap, buf, size);
 }
 extern "C" void qcom_dwc3_vbus(int online) {
     gVbusOn = online != 0;
