@@ -45,7 +45,7 @@ struct Region {IOMemoryMap *map; volatile uint32_t *va;};
 Region gGcc, gScratch, gPhy, gTcsrMap, gRetimerSe, gQmpPhy;
 IOLock *gPhyMuxLock;
 GeniI2c gRetimerBus;
-bool gSuperSpeed, gRetimerReady, gDpModeActive;
+bool gSuperSpeed, gRetimerReady, gDpModeActive, gDpFourLane, gDpReverse;
 uint16_t gRetimerId;
 void stage(int value) {native_usb_stats[0] = (uint32_t)value;}
 bool mapRegion(Region &r, uint64_t pa, uint64_t bytes) {
@@ -570,7 +570,9 @@ public:
         // snps,dis_u2_susphy_quirk, snps,dis_enblslpm_quirk: this board never suspends the eUSB2 PHY clock from the core.
         write(0x200, read(0x200) & ~(1u << 6 | 1u << 8));
         write(0x2c0, read(0x2c0) & ~(1u << 17));
-        if (!gSuperSpeed) write(0x700, read(0x700) & ~7u);   // High speed
+        if (!gSuperSpeed || (__atomic_load_n(&gDpModeActive, __ATOMIC_ACQUIRE) && __atomic_load_n(&gDpFourLane, __ATOMIC_ACQUIRE))) {
+            write(0x700, read(0x700) & ~7u);   // High speed
+        }
         native_usb_stats[16] = read(0x700); native_usb_stats[17] = read(0x110); native_usb_stats[18] = read(0x200);
         return result;
     }
@@ -833,11 +835,18 @@ extern "C" int qcom_ps5169_set_mode(uint8_t mode, bool reverse, uint16_t *outId)
 extern "C" int qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse) {
     if (!gGcc.va) return -19;
     if (gPhyMuxLock) IOLockLock(gPhyMuxLock);
+    if (dpActive && __atomic_load_n(&gDpModeActive, __ATOMIC_ACQUIRE) &&
+        gDpFourLane == fourLane && gDpReverse == reverse) {
+        if (gPhyMuxLock) IOLockUnlock(gPhyMuxLock);
+        return 0;
+    }
     bool ok = gQmpPhy.va != nullptr || mapRegion(gQmpPhy, 0x088e8000, 0x3000);
     if (ok && (gGcc.va[0x39060 / 4] & (1u << 31))) {
         ok = rcg(0x39070, 0) && branch(0x39060) && branch(0x39064);
     }
     if (ok) {
+        __atomic_store_n(&gDpFourLane, dpActive ? fourLane : false, __ATOMIC_RELEASE);
+        __atomic_store_n(&gDpReverse, dpActive ? reverse : false, __ATOMIC_RELEASE);
         __atomic_store_n(&gDpModeActive, dpActive, __ATOMIC_RELEASE);
         volatile uint8_t *base = reinterpret_cast<volatile uint8_t *>(gQmpPhy.va);
         auto rd = [&](uint32_t o) {return *reinterpret_cast<volatile uint32_t *>(base + o);};
