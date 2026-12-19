@@ -319,7 +319,9 @@ bool retimerApplyModeLocked(uint8_t mode, bool reverse) {
              retimerWrite(&gRetimerBus, se, 0xa0, 0x02) &&
              retimerWrite(&gRetimerBus, se, 0xa1, 0x00);
     } else if (mode == 1u) { // USB3 only
-        ok = retimerWrite(&gRetimerBus, se, 0x40, reverse ? 0xd0 : 0xc0);
+        ok = retimerWrite(&gRetimerBus, se, 0x40, reverse ? 0xd0 : 0xc0) &&
+             retimerWrite(&gRetimerBus, se, 0xa0, 0x02) &&
+             retimerWrite(&gRetimerBus, se, 0xa1, 0x00);
     } else if (mode == 2u) { // 4-lane DP (Pin C/E)
         ok = retimerWrite(&gRetimerBus, se, 0x40, reverse ? 0xb0 : 0xa0) &&
              retimerWrite(&gRetimerBus, se, 0xa0, 0x00) &&
