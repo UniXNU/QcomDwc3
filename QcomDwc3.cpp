@@ -42,8 +42,11 @@ constexpr uint64_t kCore = 0x0a600000, kAppleWindow = kCore + 0xc000, kQscratch 
 constexpr uint32_t kCmdDbSize = 0x20000, kIrq = 133 + 32, kSid = 0x40;
 constexpr unsigned kOwnedTcs = 2;   // shared with the microphone rail under the same lock
 struct Region {IOMemoryMap *map; volatile uint32_t *va;};
-Region gGcc, gScratch, gPhy, gTcsrMap;
-bool gSuperSpeed;
+Region gGcc, gScratch, gPhy, gTcsrMap, gRetimerSe, gQmpPhy;
+IOLock *gPhyMuxLock;
+GeniI2c gRetimerBus;
+bool gSuperSpeed, gRetimerReady, gDpModeActive, gDpFourLane, gDpReverse;
+uint16_t gRetimerId;
 void stage(int value) {native_usb_stats[0] = (uint32_t)value;}
 bool mapRegion(Region &r, uint64_t pa, uint64_t bytes) {
     IODeviceMemory *d = IODeviceMemory::withRange(pa, bytes);
@@ -250,22 +253,26 @@ bool i2cFinish(GeniI2c *bus, volatile uint32_t *se) {
 bool retimerWrite(GeniI2c *bus, volatile uint32_t *se, uint8_t reg, uint8_t value) {
     return geni_i2c_start_write(bus, reg, value) == 0 && i2cFinish(bus, se);
 }
-bool retimerInit(bool reverse) {
-    Region tlmm = {}, engine = {};
-    bool ok = mapRegion(tlmm, 0xf100000, 0x30000) && mapRegion(engine, 0xa80000, 0x4000);
+bool retimerEnsureReadyLocked() {
+    if (gRetimerReady && gRetimerSe.va) return true;
+    Region tlmm = {};
+    if (!mapRegion(tlmm, 0xf100000, 0x30000)) {native_usb_stats[32] = 1u << 16; return false;}
+    if (!gRetimerSe.va && !mapRegion(gRetimerSe, 0xa80000, 0x4000)) {
+        tlmm.map->release(); native_usb_stats[32] = 1u << 16; return false;
+    }
     native_usb_stats[32] = 1u << 16;
-    if (!ok) return false;
     // Reset released, then wait out the part's start (Linux: 20 ms).
     tlmm.va[(7 * 0x1000 + 4) / 4] = 1u << 1; barrier();
     tlmm.va[(7 * 0x1000) / 4] = 1u << 9; barrier();
     // qup1_se0 on GPIO 28, 29 with pull up, the serial engine clock and wrap 1's bus clocks on (BRANCH_HALT_VOTED).
     tlmm.va[(28 * 0x1000) / 4] = 3u | 1u << 2; tlmm.va[(29 * 0x1000) / 4] = 3u | 1u << 2; barrier();
+    tlmm.map->release();
     sm8550_gcc_update32(gGcc.va + 0x52008 / 4, 0, 1u << 22 | 1u << 18 | 1u << 19 | 1u << 20 | 1u << 21);
     IOSleep(20);
     native_usb_stats[32] = 2u << 16;
     // Nothing brought this engine up before: geni_se_init, the clock from the DFS table's XO level, SCL at 100 kHz from a 19.2 MHz clock
     // (geni_i2c_clk_map_19p2mhz; the retimer takes up to 400 kHz, so this stays in spec if the level runs faster).
-    volatile uint32_t *se = engine.va;
+    volatile uint32_t *se = gRetimerSe.va;
     unsigned level = 8;
     for (unsigned i = 0; i < 8 && level == 8; ++i) {
         const uint32_t cfg = gGcc.va[(0x18010 + 0x1c + 4 * i) / 4];
@@ -282,32 +289,58 @@ bool retimerInit(bool reverse) {
     se[GENI_CLK_CFG / 4] = 7u << 4 | 1u;
     se[GENI_SCL_COUNTERS / 4] = 10u << 20 | 12u << 10 | 26u;
     barrier();
-    static GeniI2c bus;
-    const GeniIo io = {i2cRead, i2cWrite, const_cast<uint32_t *>(engine.va)};
+    const GeniIo io = {i2cRead, i2cWrite, const_cast<uint32_t *>(se)};
     uint32_t config = 0;
-    if (geni_i2c_prepare(&bus, &io, 0x28, &config)) {native_usb_stats[32] = 3u << 16 | (config >> 24); return false;}
+    if (geni_i2c_prepare(&gRetimerBus, &io, 0x28, &config)) {native_usb_stats[32] = 3u << 16 | (config >> 24); return false;}
     uint32_t id = 0;
     for (unsigned i = 0; i < 2; ++i) {
-        if (geni_i2c_start_read(&bus, (uint8_t)(0xac + i)) || !i2cFinish(&bus, engine.va)) {native_usb_stats[32] = (4u + i) << 16; return false;}
-        id |= (uint32_t)bus.data << (8 * i);
+        if (geni_i2c_start_read(&gRetimerBus, (uint8_t)(0xac + i)) || !i2cFinish(&gRetimerBus, se)) {native_usb_stats[32] = (4u + i) << 16; return false;}
+        id |= (uint32_t)gRetimerBus.data << (8 * i);
     }
+    gRetimerId = (uint16_t)id;
     native_usb_stats[32] = 6u << 16 | id;
     static const uint8_t table[][2] = {{0x8d, 1}, {0x90, 1}, {0x51, 0x87}, {0x50, 0x20}, {0x54, 0x11}, {0x5d, 0x66}, {0x52, 0x50}, {0x55, 0}, {0x56, 0},
         {0x57, 0}, {0x58, 0}, {0x59, 0}, {0x5a, 0}, {0x5b, 0}, {0x5e, 6}, {0x5f, 0}, {0x60, 0}, {0x61, 3}, {0x65, 0x40}, {0x66, 0}, {0x67, 3}, {0x75, 0x0c},
         {0x77, 0}, {0x78, 0x7c}};
-    ok = retimerWrite(&bus, engine.va, 0x9d, 0x80);
+    bool ok = retimerWrite(&gRetimerBus, se, 0x9d, 0x80);
     IOSleep(10);
-    ok = ok && retimerWrite(&bus, engine.va, 0x9d, 0) && retimerWrite(&bus, engine.va, 0x40, 0x80) && retimerWrite(&bus, engine.va, 0xa0, 2);
-    for (const auto &row : table) ok = ok && retimerWrite(&bus, engine.va, row[0], row[1]);
-    ok = ok && retimerWrite(&bus, engine.va, 0x40, reverse ? 0xd0 : 0xc0);
-    native_usb_stats[32] = (ok ? 7u : 8u) << 16 | id;
+    ok = ok && retimerWrite(&gRetimerBus, se, 0x9d, 0) && retimerWrite(&gRetimerBus, se, 0x40, 0x80) && retimerWrite(&gRetimerBus, se, 0xa0, 2);
+    for (const auto &row : table) ok = ok && retimerWrite(&gRetimerBus, se, row[0], row[1]);
+    gRetimerReady = ok;
+    if (!ok) native_usb_stats[32] = 8u << 16 | id;
     return ok;
+}
+bool retimerApplyModeLocked(uint8_t mode, bool reverse) {
+    if (!retimerEnsureReadyLocked()) return false;
+    volatile uint32_t *se = gRetimerSe.va;
+    bool ok = false;
+    if (mode == 0u) { // SAFE
+        ok = retimerWrite(&gRetimerBus, se, 0x40, 0x80) &&
+             retimerWrite(&gRetimerBus, se, 0xa0, 0x02) &&
+             retimerWrite(&gRetimerBus, se, 0xa1, 0x00);
+    } else if (mode == 1u) { // USB3 only
+        ok = retimerWrite(&gRetimerBus, se, 0x40, reverse ? 0xd0 : 0xc0) &&
+             retimerWrite(&gRetimerBus, se, 0xa0, 0x02) &&
+             retimerWrite(&gRetimerBus, se, 0xa1, 0x00);
+    } else if (mode == 2u) { // 4-lane DP (Pin C/E)
+        ok = retimerWrite(&gRetimerBus, se, 0x40, reverse ? 0xb0 : 0xa0) &&
+             retimerWrite(&gRetimerBus, se, 0xa0, 0x00) &&
+             retimerWrite(&gRetimerBus, se, 0xa1, 0x04);
+    } else if (mode == 3u) { // USB3 + 2-lane DP (Pin D/F)
+        ok = retimerWrite(&gRetimerBus, se, 0x40, reverse ? 0xf0 : 0xe0) &&
+             retimerWrite(&gRetimerBus, se, 0xa0, 0x00) &&
+             retimerWrite(&gRetimerBus, se, 0xa1, 0x04);
+    }
+    native_usb_stats[32] = (ok ? 7u : 8u) << 16 | gRetimerId;
+    return ok;
+}
+bool retimerInit(bool reverse) {
+    return retimerApplyModeLocked(1u, reverse);
 }
 // QMP USB3/DP combo PHY at 0x88e8000 in USB 3 only mode: qmp_combo_com_init and qmp_combo_usb_power_on.
 bool qmpInit(bool reverse) {
-    Region phy = {};
-    if (!mapRegion(phy, 0x088e8000, 0x3000)) return false;
-    volatile uint8_t *base = reinterpret_cast<volatile uint8_t *>(phy.va);
+    if (!gQmpPhy.va && !mapRegion(gQmpPhy, 0x088e8000, 0x3000)) return false;
+    volatile uint8_t *base = reinterpret_cast<volatile uint8_t *>(gQmpPhy.va);
     auto rd = [&](uint32_t o) {return *reinterpret_cast<volatile uint32_t *>(base + o);};
     auto wr = [&](uint32_t o, uint32_t v) {*reinterpret_cast<volatile uint32_t *>(base + o) = v; barrier();};
     volatile uint32_t *reset = gGcc.va + 0x50000 / 4, *common = gGcc.va + 0x50008 / 4;
@@ -339,7 +372,10 @@ bool superSpeedInit() {
     const bool reverse = tlmm.va[(11 * 0x1000 + 4) / 4] & 1u;                   // orientation-gpios, tlmm 11, active high
     native_usb_stats[34] = reverse;
     tlmm.map->release();
-    return retimerInit(reverse) && qmpInit(reverse);
+    if (gPhyMuxLock) IOLockLock(gPhyMuxLock);
+    const bool ok = gDpModeActive ? false : (retimerInit(reverse) && qmpInit(reverse));
+    if (gPhyMuxLock) IOLockUnlock(gPhyMuxLock);
+    return ok;
 }
 Region gSmmu;
 // Apple's controller driver does no cache maintenance: Apple's fabric is coherent. Here coherence comes from the SMMU's output
@@ -536,7 +572,9 @@ public:
         // snps,dis_u2_susphy_quirk, snps,dis_enblslpm_quirk: this board never suspends the eUSB2 PHY clock from the core.
         write(0x200, read(0x200) & ~(1u << 6 | 1u << 8));
         write(0x2c0, read(0x2c0) & ~(1u << 17));
-        if (!gSuperSpeed) write(0x700, read(0x700) & ~7u);   // High speed
+        if (!gSuperSpeed || (__atomic_load_n(&gDpModeActive, __ATOMIC_ACQUIRE) && __atomic_load_n(&gDpFourLane, __ATOMIC_ACQUIRE))) {
+            write(0x700, read(0x700) & ~7u);   // High speed
+        }
         native_usb_stats[16] = read(0x700); native_usb_stats[17] = read(0x110); native_usb_stats[18] = read(0x200);
         return result;
     }
@@ -575,6 +613,7 @@ OSDefineMetaClassAndStructors(QcomDwc3Xhci, AppleUSBXHCI)
 namespace {
 bool bringUp() {
     stage(1);
+    if (!gPhyMuxLock) gPhyMuxLock = IOLockAlloc();
     if (!mapRegion(gGcc, kGcc, 0x1f0000) || !mapRegion(gTcsrMap, kTcsr, 0x1000) || !mapRegion(gPhy, kPhy, 0x1000) ||
         !mapRegion(gScratch, kQscratch & ~0xfffull, 0x1000)) {stage(-1); return false;}
     gScratch.va += (kQscratch & 0xfff) / 4;
@@ -688,6 +727,7 @@ void followOrientation() {
     if (!mapRegion(tlmm, 0xf100000, 0x10000)) return;
     const uint32_t reverse = tlmm.va[(11 * 0x1000 + 4) / 4] & 1u;
     tlmm.map->release();
+    if (__atomic_load_n(&gDpModeActive, __ATOMIC_ACQUIRE)) return;
     if (gSuperSpeed && reverse != native_usb_stats[34]) {
         gSuperSpeed = superSpeedInit();
         if (!gSuperSpeed) selectUtmiClock();
@@ -784,6 +824,52 @@ void roleThread(void *, wait_result_t) {
 extern "C" void qcom_dwc3_vbus(int online) {
     gVbusOn = online != 0;
     cableChanged();
+}
+// Board DisplayPort Alt-Mode coordination: shares PS5169 retimer and QMP COM PHY safely with USB3.
+extern "C" int qcom_ps5169_set_mode(uint8_t mode, bool reverse, uint16_t *outId) {
+    if (!gGcc.va || mode > 3u) return -19;
+    if (gPhyMuxLock) IOLockLock(gPhyMuxLock);
+    const bool ok = retimerApplyModeLocked(mode, reverse);
+    if (outId) *outId = gRetimerId;
+    if (gPhyMuxLock) IOLockUnlock(gPhyMuxLock);
+    return ok ? 0 : -5;
+}
+extern "C" int qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse) {
+    if (!gGcc.va) return -19;
+    if (gPhyMuxLock) IOLockLock(gPhyMuxLock);
+    if (dpActive && __atomic_load_n(&gDpModeActive, __ATOMIC_ACQUIRE) &&
+        gDpFourLane == fourLane && gDpReverse == reverse) {
+        if (gPhyMuxLock) IOLockUnlock(gPhyMuxLock);
+        return 0;
+    }
+    bool ok = gQmpPhy.va != nullptr || mapRegion(gQmpPhy, 0x088e8000, 0x3000);
+    if (ok && (gGcc.va[0x39060 / 4] & (1u << 31))) {
+        ok = rcg(0x39070, 0) && branch(0x39060) && branch(0x39064);
+    }
+    if (ok) {
+        __atomic_store_n(&gDpFourLane, dpActive ? fourLane : false, __ATOMIC_RELEASE);
+        __atomic_store_n(&gDpReverse, dpActive ? reverse : false, __ATOMIC_RELEASE);
+        __atomic_store_n(&gDpModeActive, dpActive, __ATOMIC_RELEASE);
+        volatile uint8_t *base = reinterpret_cast<volatile uint8_t *>(gQmpPhy.va);
+        auto rd = [&](uint32_t o) {return *reinterpret_cast<volatile uint32_t *>(base + o);};
+        auto wr = [&](uint32_t o, uint32_t v) {*reinterpret_cast<volatile uint32_t *>(base + o) = v; barrier();};
+        wr(kQmpComPower, rd(kQmpComPower) | 1u);
+        wr(kQmpComTypec, (1u << 1) | (reverse ? 1u : 0u));
+        if (dpActive) {
+            wr(kQmpComMode, fourLane ? 2u : 3u); // 2=DP_ONLY, 3=USB3+DP combo
+            wr(kQmpComResetOvrd, rd(kQmpComResetOvrd) & (fourLane ? ~0x3u : ~0xfu));
+            wr(kQmpComSwi, rd(kQmpComSwi) & ~3u);
+            wr(kQmpComReset, rd(kQmpComReset) & ~1u);
+            if (fourLane && gScratch.va) selectUtmiClock();
+        } else {
+            wr(kQmpComMode, 1u); // USB3_MODE
+            wr(kQmpComResetOvrd, rd(kQmpComResetOvrd) & ~0xcu);
+            wr(kQmpComSwi, rd(kQmpComSwi) & ~3u);
+            wr(kQmpComReset, rd(kQmpComReset) & ~1u);
+        }
+    }
+    if (gPhyMuxLock) IOLockUnlock(gPhyMuxLock);
+    return ok ? 0 : -5;
 }
 extern "C" void qcom_dwc3_host_load(int result) {native_usb_stats[46] = (uint32_t)result << 16;}
 // The USB-C owner on the PMIC channel; the board's battery service owns the channel and its work loop, and calls these there.
