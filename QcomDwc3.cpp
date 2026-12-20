@@ -899,7 +899,7 @@ extern "C" uint32_t qcom_ucsi_request_data_host(uint8_t *out) {
 }
 extern "C" int qcom_ucsi_data_host(void) {return ucsi_data_host(&gUcsi);}
 extern "C" bool qcom_ucsi_connection(uint32_t *generation, uint32_t *status) {
-    if (!gUcsi.status_valid || gUcsi.state == kUcsiFailed) return false;
+    if (!gUcsi.status_valid || !gUcsi.ready || gUcsi.state == kUcsiFailed) return false;
     *generation = gUcsi.connection_generation;
     *status = gUcsi.status;
     return true;
