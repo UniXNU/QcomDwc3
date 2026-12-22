@@ -715,6 +715,8 @@ static uint32_t gHostQuirksApplied;
 static bool gXhciLoHi;
 static bool gXhciMixed64;
 static bool gPortU3Guard = true;
+extern "C" volatile uint32_t armdt_platform_pm_tree __attribute__((weak_import));
+static inline bool platformPowerTree() {return &armdt_platform_pm_tree && armdt_platform_pm_tree != 0u;}
 static bool gUsbSsDisabled;
 static bool gUsbHostOnly;
 static bool gUsbMaxIntrs1;
@@ -1252,7 +1254,8 @@ void applyDwc3HostQuirks(bool host) {
     gHostQuirksApplied = host ? q : 0u;
     gXhciLoHi = host && ((q & (1u << 7)) != 0u);
     gXhciMixed64 = host && ((q & (1u << 16)) != 0u);
-    gPortU3Guard = !host || ((q & (1u << 17)) == 0u);
+    // With the hardware's power tree a suspend is the family's own decision. Without it, ports were suspended while in use.
+    gPortU3Guard = !host || ((q & (1u << 17)) == 0u && !platformPowerTree());
     if (host) {
         if (q & (1u << 1)) gGlobals.va[0x110 / 4] |= 1u;  // GCTL.DSBLCLKGTNG
         const uint32_t ver = gGlobals.va[0x1a0 / 4];
@@ -1359,9 +1362,11 @@ void followOrientation() {
         if (!gSuperSpeed) selectUtmiClock();
     }
 }
-// Power for the host tree. Without it the root ports fell back to kPowerStateSuspended during enumeration, the link went to U3 and the first
-// GET_DESCRIPTOR failed. Why nothing below keeps them on is not known yet; this holds the ports on while the host role lasts. The approach
-// comes from PadUsbDwc3.cpp in breezeczz/UniXNU-caihong (SM8650, macOS 27.3).
+// The fallback for a platform that puts every device below the root domain (platform-pm-tree=0, or an ArmDTPlatform without the fix).
+// A port gives up its own power request once a device exists and relies on that device, its power child, to keep it on. Side by side below
+// the root domain the request never reaches it and the port sleeps during enumeration, so this forces the tree on every 250 ms. That is
+// too late for a device behind a hub: its first descriptor arrives, the port sleeps, and the rest of the enumeration has failed by the
+// next pass. With the hardware's power tree in place none of this runs. The approach comes from PadUsbDwc3.cpp in breezeczz/UniXNU-caihong.
 static constexpr const char *kShengPmForcedKey = "sheng-usb-pm-forced";
 
 static void attachNubPower(QcomDwc3Nub *nub) {
@@ -1457,7 +1462,7 @@ static void walkHostTreePower(IOService *parent, unsigned depth,
 }
 
 static void ensureHostTreePower(QcomDwc3Xhci *host) {
-    if (!host) return;
+    if (!host || platformPowerTree()) return;
     uint32_t ports = 0, hubs = 0, devs = 0, clsPm = 0;
     walkHostTreePower(host, 0, ports, hubs, devs, clsPm);
     gHostPortsSeen = ports;
@@ -1777,11 +1782,11 @@ extern "C" size_t qcom_dwc3_format_diag(char *out, size_t cap) {
            native_usb_stats[19], native_usb_stats[20], native_usb_stats[21], gSuperSpeed ? 1u : 0u,
            native_usb_stats[34], native_usb_stats[32], native_usb_stats[33],
            native_usb_stats[40], native_usb_stats[41], native_usb_stats[42], native_usb_stats[43]);
-    append("role: r=%x n=%u xhci=%x trans=%u host_act=%u quirks=%x ss_arg=%u ho=%u smmu_m0=%u cnr=%x/%ums pm=%u/%u/%u/%u/%u/%u/%u u3=%u/%u/%u lohi=%u/%u dp=%u/%u/%u\n",
+    append("role: r=%x n=%u xhci=%x trans=%u host_act=%u quirks=%x ss_arg=%u ho=%u smmu_m0=%u cnr=%x/%ums tree=%u pm=%u/%u/%u/%u/%u/%u/%u u3=%u/%u/%u lohi=%u/%u dp=%u/%u/%u\n",
            native_usb_stats[44], native_usb_stats[45], native_usb_stats[46],
            transitioning ? 1u : 0u, hostActive ? 1u : 0u, gHostQuirksApplied,
            gUsbSsDisabled ? 0u : 1u, gUsbHostOnly ? 1u : 0u, gSmmuCoherentM0 ? 1u : 0u,
-           gCnrSts, gCnrMs,
+           gCnrSts, gCnrMs, platformPowerTree() ? 1u : 0u,
            gHostPowerForced, gHostPortPmForced, gHostPortPmReassert, gHostPortsSeen, gHostHubsSeen, gHostDevsSeen, gHostClassPmForced,
            gPortU3Guard ? 1u : 0u, gPortU3Blocked, gDbU3Saw,
            gXhciLoHi ? 1u : 0u, gXhciMixed64 ? 1u : 0u,

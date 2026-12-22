@@ -12,7 +12,7 @@ SM8550 with a PM8550B eUSB2 repeater, a QMP USB3/DP PHY and a PS5169 retimer. Se
 
 UCSI reports the cable partner: a host selects device mode and a peripheral selects host mode. Until UCSI answers, the charger's online value stands in for a host. One role runs at a time, with a core soft reset between roles.
 
-In host mode the device stack asks for no power. The xHCI subclass keeps the controller on while its ports are idle, and the role thread keeps the ports, hubs, devices and class drivers below it on.
+In host mode the device stack asks for no power. The xHCI subclass keeps the controller on while its ports are idle. Below it, power follows the family when `ArmDTPlatform` gives USB devices their hardware power parent (`armdt_platform_pm_tree`). Without that, the role thread forces the ports, hubs, devices and class drivers on, which is enough for a device on the port but not for one behind a hub.
 
 SM8550 routes one interrupt line to interrupter 0. The subclass services interrupters 1 and 2 from a timer on the controller's work loop: every 100 us for 20 ms after a doorbell or an event, otherwise every 4 ms. This needs `isochronousInterrupt`, `ioInterrupt` and `ringDoorbell` in the board's `AppleUSBXHCI` class layout; without them the driver builds but transfers on those interrupters do not complete.
 
@@ -40,6 +40,6 @@ SM8550 routes one interrupt line to interrupter 0. The subclass services interru
 | --- | --- |
 | Working | Enumeration as `05ac:12ab` at 10 Gbps on a USB 3 cable and 480 Mbps on a USB 2 cable, re-enumeration, Trust dialog, pairing with a Mac, lockdown sessions and service start |
 | Working | Host mode on macOS 27.3: a USB 3 SSD on the port enumerates at 5 Gbps, mounts, and enumerates again after a reconnect |
-| Partial | Hubs enumerate. Most devices behind a hub answer the device descriptor and then fail with transaction errors |
+| Working | Devices behind a hub on macOS 27.3, with an `ArmDTPlatform` that provides the power tree: SSD, card reader, second hub, low-speed keyboard and mouse receiver; a network adapter enumerates. Without it most of them fail after the device descriptor |
 | Partial | Sleep with an SSD attached: bulk transfers time out for up to 30 s after the wake |
 | Not tested | Sustained transfers, app installation, the reverse cable orientation on USB 3 in device mode, host mode on iPadOS |
