@@ -262,7 +262,7 @@ int main() {
                                         kUcsiCapGetAttentionVdo | kUcsiCapFwUpdateReq | kUcsiCapSecurityReq | kUcsiCapSetRetimerMode)
            == (0xdbe70000ull | (1ull << 32) | (1ull << 19) | (1ull << 20) | (1ull << 26) | (1ull << 29)));
 
-    // 7. Transient CCI_BUSY during SET_UOR(DFP) polls through grace window and completes without CANCEL.
+    // 7a. Transient CCI_BUSY during SET_UOR(DFP) polls through grace window and completes without CANCEL.
     {
         Ppm p;
         p.buffer = 48;
@@ -291,7 +291,38 @@ int main() {
         assert(u.state == kUcsiReady && u.errors == 0 && u.partner == kUcsiPartnerUfp);
     }
 
-    // 8. Persistent CCI_BUSY -> CANCEL -> timeout auto-recovers via PPM_RESET to kUcsiReady.
+    // 7b. Transient CCI_BUSY during GET_CONNECTOR_STATUS polls through grace window without CANCEL or error.
+    {
+        Ppm p;
+        p.buffer = 48;
+        p.status = (1u << 19) | (3u << 16) | ((uint32_t)kUcsiPartnerDfp << 29);
+        QcomUcsi u;
+        uint8_t in[QCOM_UCSI_MAX_MESSAGE], out[QCOM_UCSI_MAX_MESSAGE];
+        run(u, p, ucsi_start(&u, out), out);
+        assert(u.state == kUcsiReady && u.errors == 0);
+        p.cci = 1u << 1;
+        uint32_t n = ucsi_receive(&u, in, p.notify(in), out);
+        assert(n > 0 && u.state == kUcsiIndRead);
+        n = ucsi_receive(&u, in, p.readAnswer(in), out);
+        assert(n > 0 && u.state == kUcsiAskStatus);
+        p.cci = kUcsiCciBusy;
+        for (int i = 0; i < 5; ++i) {
+            n = ucsi_receive(&u, in, p.readAnswer(in), out);
+            assert(n == 0 && u.state == kUcsiAskStatus && u.polling == 1);
+            n = ucsi_tick(&u, out);
+            assert(n > 0 && u.state == kUcsiAskStatus);
+        }
+        assert(u.errors == 0);
+        p.status = (1u << 19) | (1u << 20) | (1u << 21) | ((uint32_t)kUcsiPartnerUfp << 29);
+        ucsi_put32(p.msg_in, p.status);
+        p.cci = kUcsiCciCommandComplete;
+        n = ucsi_receive(&u, in, p.readAnswer(in), out);
+        assert(n > 0 && u.state == kUcsiAckStatus && u.partner == kUcsiPartnerUfp);
+        run(u, p, n, out);
+        assert(u.state == kUcsiReady && u.errors == 0 && u.partner == kUcsiPartnerUfp);
+    }
+
+    // 8a. Persistent CCI_BUSY during SET_UOR(DFP) -> CANCEL -> timeout auto-recovers via PPM_RESET to kUcsiReady.
     {
         Ppm p;
         p.buffer = 48;
@@ -322,11 +353,46 @@ int main() {
         assert(u.state == kUcsiReady && u.recoveries == 0);
     }
 
-    // 9. Incoming kUcsiOpNotify revives UCSI even from kUcsiFailed.
+    // 8b. Persistent CCI_BUSY during GET_CONNECTOR_STATUS -> CANCEL -> timeout auto-recovers via PPM_RESET.
     {
         Ppm p;
         p.buffer = 48;
-        p.status = (1u << 19) | (3u << 16) | (1u << 21) | ((uint32_t)kUcsiPartnerUfp << 29);
+        p.status = (1u << 19) | (3u << 16) | ((uint32_t)kUcsiPartnerDfp << 29);
+        QcomUcsi u;
+        uint8_t in[QCOM_UCSI_MAX_MESSAGE], out[QCOM_UCSI_MAX_MESSAGE];
+        run(u, p, ucsi_start(&u, out), out);
+        assert(u.state == kUcsiReady && u.partner == kUcsiPartnerDfp);
+        p.cci = 1u << 1;
+        uint32_t n = ucsi_receive(&u, in, p.notify(in), out);
+        n = ucsi_receive(&u, in, p.readAnswer(in), out);
+        assert(n > 0 && u.state == kUcsiAskStatus);
+        p.cci = kUcsiCciBusy;
+        for (unsigned i = 0; i < kUcsiBusyGracePolls; ++i) {
+            n = ucsi_receive(&u, in, p.readAnswer(in), out);
+            if (i + 1 < kUcsiBusyGracePolls) {
+                assert(n == 0 && u.state == kUcsiAskStatus && u.polling == 1);
+                ucsi_tick(&u, out);
+            } else {
+                assert(n > 0 && u.state == kUcsiCancelling);
+            }
+        }
+        uint32_t recoveryOut = 0;
+        for (unsigned i = 0; i <= kUcsiPollsPerCommand + 1; ++i) {
+            u.polling = 1;
+            recoveryOut = ucsi_tick(&u, out);
+            if (u.state == kUcsiResetting) break;
+        }
+        assert(u.state == kUcsiResetting && recoveryOut > 0 && u.recoveries == 1);
+        p.status = (1u << 19) | (1u << 20) | (1u << 21) | ((uint32_t)kUcsiPartnerUfp << 29);
+        run(u, p, recoveryOut, out);
+        assert(u.state == kUcsiReady && u.recoveries == 0 && u.partner == kUcsiPartnerUfp && u.usb == 1);
+    }
+
+    // 9. Incoming kUcsiOpNotify revives UCSI even after kUcsiFailed.
+    {
+        Ppm p;
+        p.buffer = 48;
+        p.status = (1u << 19) | (1u << 20) | (1u << 21) | ((uint32_t)kUcsiPartnerUfp << 29);
         QcomUcsi u;
         uint8_t in[QCOM_UCSI_MAX_MESSAGE], out[QCOM_UCSI_MAX_MESSAGE];
         ucsi_start(&u, out);
@@ -334,7 +400,7 @@ int main() {
         uint32_t n = ucsi_receive(&u, in, p.notify(in), out);
         assert(n > 0 && u.state == kUcsiFirstRead);
         run(u, p, n, out);
-        assert(u.state == kUcsiReady && u.partner == kUcsiPartnerUfp);
+        assert(u.state == kUcsiReady && u.partner == kUcsiPartnerUfp && u.usb == 1);
     }
 
     puts("PASS QcomUcsi tests");
