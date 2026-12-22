@@ -25,6 +25,7 @@ struct Ppm {
     bool camNotSupported = false;
     uint16_t alt_svid = 0xff01u;
     uint8_t cam_mask = 0x01u;
+    uint16_t err_status = 0x0010u;
     uint32_t pending = 0;
     uint32_t post_ack_status = 0;
     bool has_post_ack_status = false;
@@ -41,7 +42,7 @@ struct Ppm {
             if (c & (1ull << 17)) ccPending = false;
             if (c & (1ull << 16)) {
                 pending = 0;
-                status &= ~(1u << 14);
+                status &= ~0xffffu;
                 if (has_post_ack_status) {
                     status = post_ack_status;
                     has_post_ack_status = false;
@@ -98,6 +99,11 @@ struct Ppm {
         } else if (cmd == 0x12) {
             cci = kUcsiCciCommandComplete;
             ucsi_put32(msg_in, status);
+            ccPending = true;
+        } else if (cmd == 0x13) {
+            cci = kUcsiCciCommandComplete;
+            msg_in[0] = (uint8_t)(err_status & 0xffu);
+            msg_in[1] = (uint8_t)(err_status >> 8);
             ccPending = true;
         } else if (c == kUcsiDataHost) {
             cci = rejectRole ? kUcsiCciError : kUcsiCciCommandComplete;
@@ -181,12 +187,14 @@ int main() {
         for (uint8_t c = 1; c <= p.num_connectors; ++c) {
             assert(p.log[i++] == (kUcsiCmdGetConnCap | ((uint64_t)c << 16)));
             assert(p.log[i++] == kUcsiAckCommand);
-            assert(p.log[i++] == (kUcsiCmdGetAltModes | ((uint64_t)c << 24) | (1ull << 40)));
-            assert(p.log[i++] == kUcsiAckCommand);
+            if (p.features & kUcsiCapAltModeDetails) {
+                assert(p.log[i++] == (kUcsiCmdGetAltModes | ((uint64_t)c << 24)));
+                assert(p.log[i++] == kUcsiAckCommand);
+            }
             assert(p.log[i++] == (0x12ull | ((uint64_t)c << 16)));
             assert(p.log[i++] == kUcsiAckCommand);
         }
-        assert(u.init_alt_svid == 0xff01u);
+        assert(u.init_alt_svid == ((p.features & kUcsiCapAltModeDetails) ? 0xff01u : 0u));
         const uint64_t expect_ntfy = (buffer == 48u)
             ? 0xdbe70000ull
             : (0xdbe70000ull | (1ull << 32) | (1ull << 19));
@@ -283,6 +291,7 @@ int main() {
         run(u, p, n, out);
         assert(u.state == kUcsiReady);
         assert(ucsi_data_host(&u) == (reject ? -95 : 1));
+        if (reject) assert(u.last_err_status == 0x0010u);
         assert(ucsi_request_data_host(&u, out) == 0);
     }
 
@@ -434,26 +443,27 @@ int main() {
         assert(u.state == kUcsiReady && u.partner == kUcsiPartnerUfp && u.usb == 1);
     }
 
-    // 10. NOT_SUPPORTED on GET_ALTERNATE_MODES and GET_CAM_SUPPORTED is non-fatal (0 errors),
-    //     and a status transition occurring right before ACK_CI is captured by post-ACK GET_CONNECTOR_STATUS.
+    // 10. features=0 skips GET_ALTERNATE_MODES; NOT_SUPPORTED on GET_CAM_SUPPORTED is non-fatal (0 errors);
+    //     post-ACK status transitions (including non-zero change bits in post-ACK status) are captured and ACKed cleanly.
     {
         Ppm p;
         p.buffer = 48;
-        p.altNotSupported = true;
+        p.features = 0;
         p.camNotSupported = true;
         p.status = 0;
         QcomUcsi u;
         uint8_t in[QCOM_UCSI_MAX_MESSAGE], out[QCOM_UCSI_MAX_MESSAGE];
         run(u, p, ucsi_start(&u, out), out);
         assert(u.state == kUcsiReady && u.errors == 0 && u.init_alt_svid == 0 && !u.connected);
+        for (uint64_t c : p.log) assert((c & 0xffu) != 0x0cu);
         // Simulate hotplug: initial status shows connected without PD/altmode yet,
-        // while PD+UFP+AltMode finishes right as ACK_CI clears the change bit.
+        // while PD+UFP+AltMode finishes right as ACK_CI clears the first change bit (setting bit 12 in post-ACK status).
         p.status = (1u << 14) | (1u << 19) | (1u << 21);
-        p.post_ack_status = (1u << 19) | (3u << 16) | (1u << 21) | (1u << 22) | ((uint32_t)kUcsiPartnerUfp << 29);
+        p.post_ack_status = (1u << 12) | (1u << 19) | (3u << 16) | (1u << 21) | (1u << 22) | ((uint32_t)kUcsiPartnerUfp << 29);
         p.has_post_ack_status = true;
         p.pending = 1u << 1;
         run(u, p, ucsi_receive(&u, in, p.notify(in), out), out);
-        assert(u.state == kUcsiReady && u.errors == 0 && u.changes == 1);
+        assert(u.state == kUcsiReady && u.errors == 0 && u.changes == 2);
         assert(u.connected && u.power_op_mode == kUcsiPwrOpModePd && u.partner == kUcsiPartnerUfp);
         assert((u.status & (1u << 22)) != 0u);
     }

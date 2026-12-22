@@ -71,7 +71,7 @@ struct Region {IOMemoryMap *map; volatile uint32_t *va;};
 Region gGcc, gScratch, gPhy, gTcsrMap, gRetimerSe, gQmpPhy;
 IOLock *gPhyMuxLock;
 GeniI2c gRetimerBus;
-bool gSuperSpeed, gRetimerReady, gDpModeActive, gDpFourLane, gDpReverse;
+bool gSuperSpeed, gRetimerReady, gRetimerPowered, gDpModeActive, gDpFourLane, gDpReverse;
 uint16_t gRetimerId;
 uint8_t gRetimerMode = 0xffu;
 void stage(int value) {native_usb_stats[0] = (uint32_t)value;}
@@ -305,22 +305,54 @@ bool i2cFinish(GeniI2c *bus, volatile uint32_t *se) {
 bool retimerWrite(GeniI2c *bus, volatile uint32_t *se, uint8_t reg, uint8_t value) {
     return geni_i2c_start_write(bus, reg, value) == 0 && i2cFinish(bus, se);
 }
-bool retimerEnsureReadyLocked() {
-    if (gRetimerReady && gRetimerSe.va) return true;
+bool retimerSetGpio7Locked(bool high) {
+    Region tlmm = {};
+    if (!mapRegion(tlmm, 0xf100000, 0x10000)) return false;
+    tlmm.va[(7 * 0x1000 + 4) / 4] = high ? (1u << 1) : 0u; barrier();
+    tlmm.va[(7 * 0x1000) / 4] = 1u << 9; barrier();
+    tlmm.map->release();
+    return true;
+}
+bool retimerWriteConfigTableLocked(bool hostMode) {
+    volatile uint32_t *se = gRetimerSe.va;
+    static const uint8_t table[][2] = {{0x8d, 1}, {0x90, 1}, {0x51, 0x87}, {0x50, 0x20}, {0x54, 0x11}, {0x5d, 0x66}, {0x52, 0x50}, {0x55, 0}, {0x56, 0},
+        {0x57, 0}, {0x58, 0}, {0x59, 0}, {0x5a, 0}, {0x5b, 0}, {0x5e, 6}, {0x5f, 0}, {0x60, 0}, {0x61, 3}, {0x65, 0x40}, {0x66, 0}, {0x67, 3}, {0x75, 0x0c},
+        {0x77, 0}, {0x78, 0x7c}};
+    bool ok = retimerWrite(&gRetimerBus, se, 0x9d, 0x80);
+    IOSleep(10);
+    ok = ok && retimerWrite(&gRetimerBus, se, 0x9d, 0) && retimerWrite(&gRetimerBus, se, 0x40, 0x80);
+    if (!hostMode) ok = ok && retimerWrite(&gRetimerBus, se, 0x04, 0x44); // disable U1 status Rx_Det in Device mode
+    ok = ok && retimerWrite(&gRetimerBus, se, 0xa0, 2);
+    for (const auto &row : table) ok = ok && retimerWrite(&gRetimerBus, se, row[0], row[1]);
+    return ok;
+}
+bool retimerEnsureReadyLocked(bool hostMode) {
+    if (gRetimerReady && gRetimerSe.va) {
+        if (!gRetimerPowered) {
+            if (!retimerSetGpio7Locked(true)) return false;
+            IOSleep(50);
+            gRetimerPowered = true;
+            if (!retimerWriteConfigTableLocked(hostMode)) {
+                native_usb_stats[32] = 8u << 16 | gRetimerId;
+                return false;
+            }
+        }
+        return true;
+    }
     Region tlmm = {};
     if (!mapRegion(tlmm, 0xf100000, 0x30000)) {native_usb_stats[32] = 1u << 16; return false;}
     if (!gRetimerSe.va && !mapRegion(gRetimerSe, 0xa80000, 0x4000)) {
         tlmm.map->release(); native_usb_stats[32] = 1u << 16; return false;
     }
     native_usb_stats[32] = 1u << 16;
-    // Reset released, then wait out the part's start (Linux: 20 ms).
+    // Reset released, then wait out the part's start (ps5169.c: 50 ms after active pinctrl).
     tlmm.va[(7 * 0x1000 + 4) / 4] = 1u << 1; barrier();
     tlmm.va[(7 * 0x1000) / 4] = 1u << 9; barrier();
     // qup1_se0 on GPIO 28, 29 with pull up, the serial engine clock and wrap 1's bus clocks on (BRANCH_HALT_VOTED).
     tlmm.va[(28 * 0x1000) / 4] = 3u | 1u << 2; tlmm.va[(29 * 0x1000) / 4] = 3u | 1u << 2; barrier();
     tlmm.map->release();
     sm8550_gcc_update32(gGcc.va + 0x52008 / 4, 0, 1u << 22 | 1u << 18 | 1u << 19 | 1u << 20 | 1u << 21);
-    IOSleep(20);
+    IOSleep(50);
     native_usb_stats[32] = 2u << 16;
     // Nothing brought this engine up before: geni_se_init, the clock from the DFS table's XO level, SCL at 100 kHz from a 19.2 MHz clock
     // (geni_i2c_clk_map_19p2mhz; the retimer takes up to 400 kHz, so this stays in spec if the level runs faster).
@@ -351,26 +383,32 @@ bool retimerEnsureReadyLocked() {
     }
     gRetimerId = (uint16_t)id;
     native_usb_stats[32] = 6u << 16 | id;
-    static const uint8_t table[][2] = {{0x8d, 1}, {0x90, 1}, {0x51, 0x87}, {0x50, 0x20}, {0x54, 0x11}, {0x5d, 0x66}, {0x52, 0x50}, {0x55, 0}, {0x56, 0},
-        {0x57, 0}, {0x58, 0}, {0x59, 0}, {0x5a, 0}, {0x5b, 0}, {0x5e, 6}, {0x5f, 0}, {0x60, 0}, {0x61, 3}, {0x65, 0x40}, {0x66, 0}, {0x67, 3}, {0x75, 0x0c},
-        {0x77, 0}, {0x78, 0x7c}};
-    bool ok = retimerWrite(&gRetimerBus, se, 0x9d, 0x80);
-    IOSleep(10);
-    ok = ok && retimerWrite(&gRetimerBus, se, 0x9d, 0) && retimerWrite(&gRetimerBus, se, 0x40, 0x80) && retimerWrite(&gRetimerBus, se, 0xa0, 2);
-    for (const auto &row : table) ok = ok && retimerWrite(&gRetimerBus, se, row[0], row[1]);
+    const bool ok = retimerWriteConfigTableLocked(hostMode);
     gRetimerReady = ok;
+    gRetimerPowered = ok;
     if (!ok) native_usb_stats[32] = 8u << 16 | id;
     return ok;
 }
-bool retimerApplyModeLocked(uint8_t mode, bool reverse) {
-    if (!retimerEnsureReadyLocked()) return false;
+bool retimerApplyModeLocked(uint8_t mode, bool reverse, bool hostMode = false) {
+    if (mode == 0u) { // SAFE + GPIO 7 suspend (matching ps5169_notify_disconnect)
+        if (!gRetimerReady || !gRetimerSe.va) return true;
+        bool ok = true;
+        if (gRetimerPowered) {
+            volatile uint32_t *se = gRetimerSe.va;
+            ok = retimerWrite(&gRetimerBus, se, 0x40, 0x80) &&
+                 retimerWrite(&gRetimerBus, se, 0xa0, 0x02) &&
+                 retimerWrite(&gRetimerBus, se, 0xa1, 0x00);
+            (void)retimerSetGpio7Locked(false);
+            gRetimerPowered = false;
+        }
+        gRetimerMode = 0u;
+        native_usb_stats[32] = (ok ? 7u : 8u) << 16 | gRetimerId;
+        return ok;
+    }
+    if (!retimerEnsureReadyLocked(hostMode)) return false;
     volatile uint32_t *se = gRetimerSe.va;
     bool ok = false;
-    if (mode == 0u) { // SAFE
-        ok = retimerWrite(&gRetimerBus, se, 0x40, 0x80) &&
-             retimerWrite(&gRetimerBus, se, 0xa0, 0x02) &&
-             retimerWrite(&gRetimerBus, se, 0xa1, 0x00);
-    } else if (mode == 1u) { // USB3 only
+    if (mode == 1u) { // USB3 only
         ok = retimerWrite(&gRetimerBus, se, 0x40, reverse ? 0xd0 : 0xc0) &&
              retimerWrite(&gRetimerBus, se, 0xa0, 0x02) &&
              retimerWrite(&gRetimerBus, se, 0xa1, 0x00);
@@ -387,8 +425,8 @@ bool retimerApplyModeLocked(uint8_t mode, bool reverse) {
     native_usb_stats[32] = (ok ? 7u : 8u) << 16 | gRetimerId;
     return ok;
 }
-bool retimerInit(bool reverse) {
-    return retimerApplyModeLocked(1u, reverse);
+bool retimerInit(bool reverse, bool hostMode = false) {
+    return retimerApplyModeLocked(1u, reverse, hostMode);
 }
 // QMP USB3/DP combo PHY at 0x88e8000 in USB 3 only mode: qmp_combo_com_init and qmp_combo_usb_power_on.
 bool qmpInit(bool reverse) {
@@ -419,14 +457,14 @@ bool qmpInit(bool reverse) {
     return ok;
 }
 // The USB 3 path, or false for USB 2 only with the UTMI clock in place of the PIPE clock (a USB 2 cable still works on the former).
-bool superSpeedInit() {
+bool superSpeedInit(bool hostMode = false) {
     Region tlmm = {};
     if (!mapRegion(tlmm, 0xf100000, 0x10000)) return false;
     const bool reverse = tlmm.va[(11 * 0x1000 + 4) / 4] & 1u;                   // orientation-gpios, tlmm 11, active high
     native_usb_stats[34] = reverse;
     tlmm.map->release();
     if (gPhyMuxLock) IOLockLock(gPhyMuxLock);
-    const bool ok = gDpModeActive ? false : (retimerInit(reverse) && qmpInit(reverse));
+    const bool ok = gDpModeActive ? false : (retimerInit(reverse, hostMode) && qmpInit(reverse));
     if (gPhyMuxLock) IOLockUnlock(gPhyMuxLock);
     return ok;
 }
@@ -1354,19 +1392,19 @@ void setCoreRole(int role) {
     __atomic_store_n(&gCoreTransitioning, 0u, __ATOMIC_RELEASE);
 }
 // qmp_combo_typec_switch_set and ps5169: the lanes follow the plug. The GPIO means something once a cable is in.
-void followOrientation() {
+void followOrientation(bool hostMode) {
     Region tlmm = {};
     if (!mapRegion(tlmm, 0xf100000, 0x10000)) return;
     const uint32_t reverse = tlmm.va[(11 * 0x1000 + 4) / 4] & 1u;
     tlmm.map->release();
     if (gUsbSsDisabled || __atomic_load_n(&gDpModeActive, __ATOMIC_ACQUIRE)) return;
     if (gSuperSpeed && reverse != native_usb_stats[34]) {
-        gSuperSpeed = superSpeedInit();
+        gSuperSpeed = superSpeedInit(hostMode);
         if (!gSuperSpeed) selectUtmiClock();
     } else if (gSuperSpeed && gRetimerReady) {
         if (gPhyMuxLock) IOLockLock(gPhyMuxLock);
-        if (!__atomic_load_n(&gDpModeActive, __ATOMIC_ACQUIRE) && gRetimerMode == 0u) {
-            (void)retimerInit(reverse != 0u);
+        if (!__atomic_load_n(&gDpModeActive, __ATOMIC_ACQUIRE) && (!gRetimerPowered || gRetimerMode == 0u)) {
+            (void)retimerInit(reverse != 0u, hostMode);
         }
         if (gPhyMuxLock) IOLockUnlock(gPhyMuxLock);
     }
@@ -1528,14 +1566,14 @@ void enterRole(int role) {
     if (role == kRoleNone) {
         if (gRetimerReady && !__atomic_load_n(&gDpModeActive, __ATOMIC_ACQUIRE)) {
             if (gPhyMuxLock) IOLockLock(gPhyMuxLock);
-            if (!__atomic_load_n(&gDpModeActive, __ATOMIC_ACQUIRE) && gRetimerMode != 0u) {
-                (void)retimerApplyModeLocked(0u, false);
+            if (!__atomic_load_n(&gDpModeActive, __ATOMIC_ACQUIRE) && (gRetimerPowered || gRetimerMode != 0u)) {
+                (void)retimerApplyModeLocked(0u, false, false);
             }
             if (gPhyMuxLock) IOLockUnlock(gPhyMuxLock);
         }
         return;
     }
-    followOrientation();
+    followOrientation(role == kRoleHost);
     setCoreRole(role);
     if (role == kRoleHost) {
         vbusOverride(false);

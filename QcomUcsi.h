@@ -50,6 +50,7 @@ static const uint64_t
     kUcsiCmdGetAltModes = 0x0cull,
     kUcsiCmdGetCamSup = 0x0dull,
     kUcsiStatus = 0x12ull | (1ull << 16),
+    kUcsiGetErrorStatus = 0x13ull,
     kUcsiAckCommand = 0x04ull | (1ull << 17),
     kUcsiAckChange = 0x04ull | (1ull << 16),
     kUcsiDataHost = 0x09ull | (1ull << 16) | (1ull << 23) | (1ull << 25);
@@ -68,7 +69,7 @@ enum QcomUcsiState {
     kUcsiSetDataHost,
     kUcsiAckDataHost,
     kUcsiFailed,
-    /* UCSI 1.2/2.0 init, connector-change, and recovery states */
+    /* UCSI 1.2/2.0 init, connector-change, error-status, and recovery states */
     kUcsiEnableMin,
     kUcsiAckEnableMin,
     kUcsiGetCap,
@@ -87,7 +88,9 @@ enum QcomUcsiState {
     kUcsiGetCamSup,
     kUcsiAckCamSup,
     kUcsiAskPostStatus,
-    kUcsiAckPostStatus
+    kUcsiAckPostStatus,
+    kUcsiGetErrStatus,
+    kUcsiAckErrStatus
 };
 enum {kUcsiPartnerDfp = 1, kUcsiPartnerUfp = 2, kUcsiPartnerCableUfp = 4};
 enum {kUcsiPwrOpModePd = 3};
@@ -104,9 +107,9 @@ struct QcomUcsi {
     uint32_t last_conn_cap;
     uint64_t ntfy_mask;
     uint8_t power_op_mode, power_dir;
-    uint8_t cam_supported;
-    uint16_t init_alt_svid;
-    int cmd_had_error, ready, cancel_next_state;
+    uint8_t cam_supported, post_change_pending, post_loops;
+    uint16_t init_alt_svid, last_err_status;
+    int cmd_had_error, cmd_need_err_status, ready, cancel_next_state, err_resume_state;
     uint32_t busy_polls, recoveries;
 };
 static inline void ucsi_put32(uint8_t *p, uint32_t v) {p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);}
@@ -151,8 +154,20 @@ static inline uint32_t ucsi_start(struct QcomUcsi *u, uint8_t *out) {
     return ucsi_read_request(out);
 }
 static inline uint32_t ucsi_command(struct QcomUcsi *u, int state, uint8_t *out, uint64_t control) {
-    u->state = state; u->polls = 0; u->polling = 0; u->cmd_had_error = 0; u->busy_polls = 0;
+    u->state = state; u->polls = 0; u->polling = 0; u->cmd_had_error = 0; u->cmd_need_err_status = 0; u->busy_polls = 0;
     return ucsi_write_request(u, out, control);
+}
+static inline uint32_t ucsi_ack_after_cmd(struct QcomUcsi *u, int ack_state, uint32_t cci, uint8_t *out) {
+    const int had_err = (cci & (kUcsiCciError | kUcsiCciNotSupported)) != 0u;
+    const int need_err_st = (cci & kUcsiCciError) != 0u && !(cci & kUcsiCciNotSupported);
+    const uint32_t n = ucsi_command(u, ack_state, out, kUcsiAckCommand);
+    u->cmd_had_error = had_err;
+    u->cmd_need_err_status = need_err_st;
+    return n;
+}
+static inline uint32_t ucsi_read_error_status(struct QcomUcsi *u, int resume_state, uint8_t *out) {
+    u->err_resume_state = resume_state;
+    return ucsi_command(u, kUcsiGetErrStatus, out, kUcsiGetErrorStatus);
 }
 static inline void ucsi_apply_conn_status(struct QcomUcsi *u, uint32_t status) {
     /* UCSI_CONSTAT: change_connect bit 14, opmode bits 18:16, connected bit 19,
@@ -180,8 +195,11 @@ static inline uint32_t ucsi_after_cancel_or_err(struct QcomUcsi *u, int state, u
     case kUcsiEnabling:
         u->state = kUcsiFailed; u->polling = 0; return 0;
     case kUcsiGetConnCap:
-        return ucsi_command(u, kUcsiGetInitAltModes, out,
-                            kUcsiCmdGetAltModes | ((uint64_t)u->init_conn_idx << 24) | (1ull << 40));
+        if (u->features & kUcsiCapAltModeDetails) {
+            return ucsi_command(u, kUcsiGetInitAltModes, out,
+                                kUcsiCmdGetAltModes | ((uint64_t)u->init_conn_idx << 24));
+        }
+        return ucsi_command(u, kUcsiGetInitStatus, out, 0x12ull | ((uint64_t)u->init_conn_idx << 16));
     case kUcsiGetInitAltModes:
         return ucsi_command(u, kUcsiGetInitStatus, out, 0x12ull | ((uint64_t)u->init_conn_idx << 16));
     case kUcsiGetInitStatus:
@@ -193,6 +211,7 @@ static inline uint32_t ucsi_after_cancel_or_err(struct QcomUcsi *u, int state, u
         return ucsi_command(u, kUcsiEnabling, out, 0x05ull | u->ntfy_mask);
     case kUcsiSetDataHost:
         u->data_host_error = 1;
+        u->post_loops = 0;
         u->state = kUcsiReady; u->polling = 0; return 0;
     case kUcsiAskStatus:
     case kUcsiGetCamSup:
@@ -201,9 +220,13 @@ static inline uint32_t ucsi_after_cancel_or_err(struct QcomUcsi *u, int state, u
             u->change_read = 0; u->changes++;
             return ucsi_command(u, kUcsiAckChangeSent, out, kUcsiAckChange);
         }
+        u->post_loops = 0;
         u->state = kUcsiReady; u->polling = 0; return 0;
     case kUcsiAskPostStatus:
+        u->post_loops = 0;
         u->state = kUcsiReady; u->polling = 0; return 0;
+    case kUcsiGetErrStatus:
+        return ucsi_after_cancel_or_err(u, u->err_resume_state, out);
     default:
         u->state = u->ready ? kUcsiReady : kUcsiFailed; u->polling = 0; return 0;
     }
@@ -264,12 +287,13 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
         break;
     case kUcsiEnableMin:
         if (cci & (kUcsiCciCommandComplete | kUcsiCciError | kUcsiCciNotSupported)) {
-            if (cci & (kUcsiCciError | kUcsiCciNotSupported)) {u->errors++; u->cmd_had_error = 1;}
-            return ucsi_command(u, kUcsiAckEnableMin, out, kUcsiAckCommand);
+            if (cci & (kUcsiCciError | kUcsiCciNotSupported)) u->errors++;
+            return ucsi_ack_after_cmd(u, kUcsiAckEnableMin, cci, out);
         }
         break;
     case kUcsiAckEnableMin:
         if (cci & kUcsiCciAckComplete) {
+            if (u->cmd_need_err_status) return ucsi_read_error_status(u, kUcsiEnableMin, out);
             if (u->cmd_had_error) {u->state = kUcsiFailed; u->polling = 0; return 0;}
             return ucsi_command(u, kUcsiGetCap, out, kUcsiGetCapability);
         }
@@ -277,7 +301,7 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
     case kUcsiGetCap:
         if (cci & (kUcsiCciCommandComplete | kUcsiCciError | kUcsiCciNotSupported)) {
             if (cci & (kUcsiCciError | kUcsiCciNotSupported)) {
-                u->errors++; u->cmd_had_error = 1;
+                u->errors++;
             } else {
                 uint8_t ncon = mi[4] & 0x7fu;
                 if (ncon == 0u) ncon = 1u;
@@ -285,11 +309,12 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
                 u->num_connectors = ncon;
                 u->features = ucsi_get16(mi + 5);
             }
-            return ucsi_command(u, kUcsiAckGetCap, out, kUcsiAckCommand);
+            return ucsi_ack_after_cmd(u, kUcsiAckGetCap, cci, out);
         }
         break;
     case kUcsiAckGetCap:
         if (cci & kUcsiCciAckComplete) {
+            if (u->cmd_need_err_status) return ucsi_read_error_status(u, kUcsiGetCap, out);
             if (u->cmd_had_error) {u->state = kUcsiFailed; u->polling = 0; return 0;}
             u->init_conn_idx = 1;
             return ucsi_command(u, kUcsiGetConnCap, out, kUcsiCmdGetConnCap | ((uint64_t)u->init_conn_idx << 16));
@@ -297,39 +322,45 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
         break;
     case kUcsiGetConnCap:
         if (cci & (kUcsiCciCommandComplete | kUcsiCciError | kUcsiCciNotSupported)) {
-            if (cci & (kUcsiCciError | kUcsiCciNotSupported)) {u->errors++; u->cmd_had_error = 1;}
+            if (cci & (kUcsiCciError | kUcsiCciNotSupported)) u->errors++;
             else if (u->init_conn_idx == 1u) u->last_conn_cap = ucsi_get32(mi);
-            return ucsi_command(u, kUcsiAckGetConnCap, out, kUcsiAckCommand);
+            return ucsi_ack_after_cmd(u, kUcsiAckGetConnCap, cci, out);
         }
         break;
     case kUcsiAckGetConnCap:
         if (cci & kUcsiCciAckComplete) {
-            /* Query connector alternate modes (recipient=connector, offset=0, num=2) per UCSI init flow. */
-            return ucsi_command(u, kUcsiGetInitAltModes, out,
-                                kUcsiCmdGetAltModes | ((uint64_t)u->init_conn_idx << 24) | (1ull << 40));
+            if (u->cmd_need_err_status) return ucsi_read_error_status(u, kUcsiGetConnCap, out);
+            /* Match Linux ucsi_register_altmodes(): only query connector alt modes when UCSI_CAP_ALT_MODE_DETAILS is set. */
+            if (u->features & kUcsiCapAltModeDetails) {
+                return ucsi_command(u, kUcsiGetInitAltModes, out,
+                                    kUcsiCmdGetAltModes | ((uint64_t)u->init_conn_idx << 24));
+            }
+            return ucsi_command(u, kUcsiGetInitStatus, out, 0x12ull | ((uint64_t)u->init_conn_idx << 16));
         }
         break;
     case kUcsiGetInitAltModes:
         if (cci & (kUcsiCciCommandComplete | kUcsiCciError | kUcsiCciNotSupported)) {
             if (!(cci & (kUcsiCciError | kUcsiCciNotSupported)) && u->init_conn_idx == 1u)
                 u->init_alt_svid = ucsi_get16(mi);
-            return ucsi_command(u, kUcsiAckInitAltModes, out, kUcsiAckCommand);
+            return ucsi_ack_after_cmd(u, kUcsiAckInitAltModes, cci, out);
         }
         break;
     case kUcsiAckInitAltModes:
         if (cci & kUcsiCciAckComplete) {
+            if (u->cmd_need_err_status) return ucsi_read_error_status(u, kUcsiGetInitAltModes, out);
             return ucsi_command(u, kUcsiGetInitStatus, out, 0x12ull | ((uint64_t)u->init_conn_idx << 16));
         }
         break;
     case kUcsiGetInitStatus:
         if (cci & (kUcsiCciCommandComplete | kUcsiCciError | kUcsiCciNotSupported)) {
-            if (cci & (kUcsiCciError | kUcsiCciNotSupported)) {u->errors++; u->cmd_had_error = 1;}
+            if (cci & (kUcsiCciError | kUcsiCciNotSupported)) u->errors++;
             else if (u->init_conn_idx == 1u) ucsi_apply_conn_status(u, ucsi_get32(mi));
-            return ucsi_command(u, kUcsiAckInitStatus, out, kUcsiAckCommand);
+            return ucsi_ack_after_cmd(u, kUcsiAckInitStatus, cci, out);
         }
         break;
     case kUcsiAckInitStatus:
         if (cci & kUcsiCciAckComplete) {
+            if (u->cmd_need_err_status) return ucsi_read_error_status(u, kUcsiGetInitStatus, out);
             if (u->init_conn_idx < u->num_connectors) {
                 u->init_conn_idx++;
                 return ucsi_command(u, kUcsiGetConnCap, out, kUcsiCmdGetConnCap | ((uint64_t)u->init_conn_idx << 16));
@@ -340,14 +371,15 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
         break;
     case kUcsiEnabling:
         if (cci & (kUcsiCciCommandComplete | kUcsiCciError | kUcsiCciNotSupported)) {
-            if (cci & (kUcsiCciError | kUcsiCciNotSupported)) {u->errors++; u->cmd_had_error = 1;}
-            return ucsi_command(u, kUcsiAckEnable, out, kUcsiAckCommand);
+            if (cci & (kUcsiCciError | kUcsiCciNotSupported)) u->errors++;
+            return ucsi_ack_after_cmd(u, kUcsiAckEnable, cci, out);
         }
         break;
     case kUcsiAckEnable:
         if (cci & kUcsiCciAckComplete) {
+            if (u->cmd_need_err_status) return ucsi_read_error_status(u, kUcsiEnabling, out);
             if (u->cmd_had_error) {u->state = kUcsiFailed; u->polling = 0; return 0;}
-            u->ready = 1; u->recoveries = 0;
+            u->ready = 1; u->recoveries = 0; u->post_loops = 0;
             u->state = kUcsiPostEnableRead; u->polls = 0; u->polling = 0;
             return ucsi_read_request(out);
         }
@@ -384,16 +416,17 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
         break;
     case kUcsiAskStatus:
         if (cci & (kUcsiCciError | kUcsiCciNotSupported)) {
-            u->errors++; u->cmd_had_error = 1;
-            return ucsi_command(u, kUcsiAckStatus, out, kUcsiAckCommand);
+            u->errors++;
+            return ucsi_ack_after_cmd(u, kUcsiAckStatus, cci, out);
         }
         if (cci & kUcsiCciCommandComplete) {
             if (u->active_conn == 1u) ucsi_apply_conn_status(u, ucsi_get32(mi));
-            return ucsi_command(u, kUcsiAckStatus, out, kUcsiAckCommand);
+            return ucsi_ack_after_cmd(u, kUcsiAckStatus, cci, out);
         }
         break;
     case kUcsiAckStatus:
         if (cci & kUcsiCciAckComplete) {
+            if (u->cmd_need_err_status) return ucsi_read_error_status(u, kUcsiAskStatus, out);
             /* Query GET_CAM_SUPPORTED before ACK_CI per Linux ucsi_handle_connector_change() so PPMs
              * expecting the alt-mode query do not stall; NOT_SUPPORTED/ERROR is non-fatal. */
             if (u->change_read) {
@@ -405,6 +438,7 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
                 u->change_pending = 0; u->change_read = 1;
                 return ucsi_command(u, kUcsiAskStatus, out, 0x12ull | ((uint64_t)next_conn << 16));
             }
+            u->post_loops = 0;
             u->state = kUcsiReady; u->polling = 0;
             return 0;
         }
@@ -413,11 +447,12 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
         if (cci & (kUcsiCciCommandComplete | kUcsiCciError | kUcsiCciNotSupported)) {
             if (!(cci & (kUcsiCciError | kUcsiCciNotSupported)) && u->active_conn == 1u)
                 u->cam_supported = mi[0];
-            return ucsi_command(u, kUcsiAckCamSup, out, kUcsiAckCommand);
+            return ucsi_ack_after_cmd(u, kUcsiAckCamSup, cci, out);
         }
         break;
     case kUcsiAckCamSup:
         if (cci & kUcsiCciAckComplete) {
+            if (u->cmd_need_err_status) return ucsi_read_error_status(u, kUcsiGetCamSup, out);
             /* UCSI 6.5.4: separate ACK_CC_CI with CONNECTOR_CHANGE bit (bit 16 ONLY). */
             u->change_read = 0; u->pending_conn_change = 0; u->changes++;
             return ucsi_command(u, kUcsiAckChangeSent, out, kUcsiAckChange);
@@ -435,47 +470,68 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
             /* Re-read GET_CONNECTOR_STATUS after ACK_CI so changes that occurred between the initial
              * status read and ACK_CI (and were cleared by the PPM on ACK) are never missed. */
             const uint8_t post_conn = u->active_conn ? u->active_conn : 1u;
+            u->post_change_pending = 0;
             return ucsi_command(u, kUcsiAskPostStatus, out, 0x12ull | ((uint64_t)post_conn << 16));
         }
         break;
     case kUcsiAskPostStatus:
         if (cci & (kUcsiCciError | kUcsiCciNotSupported)) {
-            u->errors++; u->cmd_had_error = 1;
-            return ucsi_command(u, kUcsiAckPostStatus, out, kUcsiAckCommand);
+            u->errors++;
+            u->post_change_pending = 0;
+            return ucsi_ack_after_cmd(u, kUcsiAckPostStatus, cci, out);
         }
         if (cci & kUcsiCciCommandComplete) {
-            if (u->active_conn == 1u) ucsi_apply_conn_status(u, ucsi_get32(mi));
-            return ucsi_command(u, kUcsiAckPostStatus, out, kUcsiAckCommand);
+            const uint32_t st = ucsi_get32(mi);
+            if (u->active_conn == 1u) ucsi_apply_conn_status(u, st);
+            u->post_change_pending = ((st & 0xffffu) != 0u) ? 1u : 0u;
+            return ucsi_ack_after_cmd(u, kUcsiAckPostStatus, cci, out);
         }
         break;
     case kUcsiAckPostStatus:
         if (cci & kUcsiCciAckComplete) {
-            if (u->change_pending) {
-                const uint8_t next_conn = u->pending_conn_change ? u->pending_conn_change : 1u;
+            if (u->cmd_need_err_status) return ucsi_read_error_status(u, kUcsiAskPostStatus, out);
+            if (u->change_pending || (u->post_change_pending && u->post_loops < 4u)) {
+                const uint8_t next_conn = (u->change_pending && u->pending_conn_change)
+                    ? u->pending_conn_change : (u->active_conn ? u->active_conn : 1u);
+                if (!u->change_pending) u->post_loops++;
+                u->post_change_pending = 0;
                 u->active_conn = next_conn;
                 u->change_pending = 0; u->change_read = 1;
                 return ucsi_command(u, kUcsiAskStatus, out, 0x12ull | ((uint64_t)next_conn << 16));
             }
+            u->post_change_pending = 0; u->post_loops = 0;
             u->state = kUcsiReady; u->polling = 0;
             return 0;
+        }
+        break;
+    case kUcsiGetErrStatus:
+        if (cci & (kUcsiCciCommandComplete | kUcsiCciError | kUcsiCciNotSupported)) {
+            if (!(cci & (kUcsiCciError | kUcsiCciNotSupported))) u->last_err_status = ucsi_get16(mi);
+            return ucsi_command(u, kUcsiAckErrStatus, out, kUcsiAckCommand);
+        }
+        break;
+    case kUcsiAckErrStatus:
+        if (cci & kUcsiCciAckComplete) {
+            return ucsi_after_cancel_or_err(u, u->err_resume_state, out);
         }
         break;
     case kUcsiReady:
         if (u->change_pending) {
             const uint8_t next_conn = u->pending_conn_change ? u->pending_conn_change : 1u;
             u->active_conn = next_conn;
-            u->change_pending = 0; u->change_read = 1;
+            u->change_pending = 0; u->change_read = 1; u->post_loops = 0;
             return ucsi_command(u, kUcsiAskStatus, out, 0x12ull | ((uint64_t)next_conn << 16));
         }
         return 0;
     case kUcsiSetDataHost:
         if (cci & (kUcsiCciCommandComplete | kUcsiCciError | kUcsiCciNotSupported)) {
             if (cci & (kUcsiCciError | kUcsiCciNotSupported)) {u->errors++; u->data_host_error = 1;}
-            return ucsi_command(u, kUcsiAckDataHost, out, kUcsiAckCommand);
+            return ucsi_ack_after_cmd(u, kUcsiAckDataHost, cci, out);
         }
         break;
     case kUcsiAckDataHost:
         if (cci & kUcsiCciAckComplete) {
+            if (u->cmd_need_err_status) return ucsi_read_error_status(u, kUcsiSetDataHost, out);
             if (u->data_host_error) {u->state = kUcsiReady; u->polling = 0; return 0;}
             u->active_conn = 1;
             return ucsi_command(u, kUcsiAskStatus, out, kUcsiStatus);
