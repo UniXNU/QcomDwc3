@@ -83,6 +83,12 @@ struct Ppm {
         cci |= pending;
     }
 
+    uint32_t notify(uint8_t *m) const {
+        ucsi_put32(m, QCOM_UCSI_OWNER);
+        ucsi_put32(m + 4, 2);
+        ucsi_put32(m + 8, kUcsiOpNotify);
+        return 12;
+    }
     uint32_t readAnswer(uint8_t *m) {
         memset(m, 0, 16 + buffer);
         ucsi_put32(m, QCOM_UCSI_OWNER);
@@ -254,6 +260,94 @@ int main() {
     assert(ucsi_supported_ntfy(0x0200u, kUcsiCapAltModeDetails | kUcsiCapPdoDetails | kUcsiCapExtSupplyNtfy | kUcsiCapPdReset |
                                         kUcsiCapGetAttentionVdo | kUcsiCapFwUpdateReq | kUcsiCapSecurityReq | kUcsiCapSetRetimerMode)
            == (0xdbe70000ull | (1ull << 32) | (1ull << 19) | (1ull << 20) | (1ull << 26) | (1ull << 29)));
+
+    // 7. Transient CCI_BUSY during runtime command polls through grace window without CANCEL or error.
+    {
+        Ppm p;
+        p.buffer = 48;
+        p.status = (1u << 19) | (3u << 16) | ((uint32_t)kUcsiPartnerDfp << 29);
+        QcomUcsi u;
+        uint8_t in[QCOM_UCSI_MAX_MESSAGE], out[QCOM_UCSI_MAX_MESSAGE];
+        run(u, p, ucsi_start(&u, out), out);
+        assert(u.state == kUcsiReady && u.errors == 0);
+        // Trigger hotplug notify with connector 1 change
+        p.cci = 1u << 1;
+        uint32_t n = ucsi_receive(&u, in, p.notify(in), out);
+        assert(n > 0 && u.state == kUcsiIndRead);
+        n = ucsi_receive(&u, in, p.readAnswer(in), out);
+        assert(n > 0 && u.state == kUcsiAskStatus);
+        // 5 transient CCI_BUSY replies must poll, not cancel
+        p.cci = kUcsiCciBusy;
+        for (int i = 0; i < 5; ++i) {
+            n = ucsi_receive(&u, in, p.readAnswer(in), out);
+            assert(n == 0 && u.state == kUcsiAskStatus && u.polling == 1);
+            n = ucsi_tick(&u, out);
+            assert(n > 0 && u.state == kUcsiAskStatus);
+        }
+        assert(u.errors == 0);
+        // Now command completes with new UFP partner
+        p.status = (1u << 19) | (1u << 20) | (1u << 21) | ((uint32_t)kUcsiPartnerUfp << 29);
+        ucsi_put32(p.msg_in, p.status);
+        p.cci = kUcsiCciCommandComplete;
+        n = ucsi_receive(&u, in, p.readAnswer(in), out);
+        assert(n > 0 && u.state == kUcsiAckStatus && u.partner == kUcsiPartnerUfp);
+        run(u, p, n, out);
+        assert(u.state == kUcsiReady && u.errors == 0 && u.partner == kUcsiPartnerUfp);
+    }
+
+    // 8. Persistent CCI_BUSY -> CANCEL -> CANCEL timeout auto-recovers via PPM_RESET to kUcsiReady.
+    {
+        Ppm p;
+        p.buffer = 48;
+        p.status = (1u << 19) | (3u << 16) | ((uint32_t)kUcsiPartnerDfp << 29);
+        QcomUcsi u;
+        uint8_t in[QCOM_UCSI_MAX_MESSAGE], out[QCOM_UCSI_MAX_MESSAGE];
+        run(u, p, ucsi_start(&u, out), out);
+        assert(u.state == kUcsiReady && u.partner == kUcsiPartnerDfp);
+        // Trigger connector change
+        p.cci = 1u << 1;
+        uint32_t n = ucsi_receive(&u, in, p.notify(in), out);
+        n = ucsi_receive(&u, in, p.readAnswer(in), out);
+        assert(n > 0 && u.state == kUcsiAskStatus);
+        // Persistent CCI_BUSY exhausts grace window and escalates to CANCEL
+        p.cci = kUcsiCciBusy;
+        for (unsigned i = 0; i < kUcsiBusyGracePolls; ++i) {
+            n = ucsi_receive(&u, in, p.readAnswer(in), out);
+            if (i + 1 < kUcsiBusyGracePolls) {
+                assert(n == 0 && u.state == kUcsiAskStatus && u.polling == 1);
+                ucsi_tick(&u, out);
+            } else {
+                assert(n > 0 && u.state == kUcsiCancelling);
+            }
+        }
+        // CANCEL stays stuck in CCI_BUSY until tick timeout -> must emit PPM_RESET (not kUcsiFailed!)
+        uint32_t recoveryOut = 0;
+        for (unsigned i = 0; i <= kUcsiPollsPerCommand + 1; ++i) {
+            u.polling = 1;
+            recoveryOut = ucsi_tick(&u, out);
+            if (u.state == kUcsiResetting) break;
+        }
+        assert(u.state == kUcsiResetting && recoveryOut > 0 && u.recoveries == 1);
+        // PPM now answers normally with UFP SSD attached
+        p.status = (1u << 19) | (1u << 20) | (1u << 21) | ((uint32_t)kUcsiPartnerUfp << 29);
+        run(u, p, recoveryOut, out);
+        assert(u.state == kUcsiReady && u.recoveries == 0 && u.partner == kUcsiPartnerUfp && u.usb == 1);
+    }
+
+    // 9. Incoming kUcsiOpNotify revives UCSI even after kUcsiFailed.
+    {
+        Ppm p;
+        p.buffer = 48;
+        p.status = (1u << 19) | (1u << 20) | (1u << 21) | ((uint32_t)kUcsiPartnerUfp << 29);
+        QcomUcsi u;
+        uint8_t in[QCOM_UCSI_MAX_MESSAGE], out[QCOM_UCSI_MAX_MESSAGE];
+        ucsi_start(&u, out);
+        u.state = kUcsiFailed;
+        uint32_t n = ucsi_receive(&u, in, p.notify(in), out);
+        assert(n > 0 && u.state == kUcsiFirstRead);
+        run(u, p, n, out);
+        assert(u.state == kUcsiReady && u.partner == kUcsiPartnerUfp && u.usb == 1);
+    }
 
     puts("PASS QcomUcsi 1:1 SharkyWoA alignment tests");
     return 0;
