@@ -83,7 +83,7 @@ enum QcomUcsiState {
 };
 enum {kUcsiPartnerDfp = 1, kUcsiPartnerUfp = 2, kUcsiPartnerCableUfp = 4};
 enum {kUcsiPwrOpModePd = 3};
-enum {kUcsiPollMs = 20, kUcsiPollsPerCommand = 250};
+enum {kUcsiPollMs = 20, kUcsiPollsPerCommand = 250, kUcsiBusyGracePolls = 50, kUcsiMaxRecoveries = 3};
 struct QcomUcsi {
     int state;
     uint32_t buffer_bytes, version, cci, status, polls, polling, changes, errors, connection_generation;
@@ -97,6 +97,7 @@ struct QcomUcsi {
     uint64_t ntfy_mask;
     uint8_t power_op_mode, power_dir;
     int cmd_had_error, ready, cancel_next_state;
+    uint32_t busy_polls, recoveries;
 };
 static inline void ucsi_put32(uint8_t *p, uint32_t v) {p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);}
 static inline uint32_t ucsi_get32(const uint8_t *p) {return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;}
@@ -140,7 +141,7 @@ static inline uint32_t ucsi_start(struct QcomUcsi *u, uint8_t *out) {
     return ucsi_read_request(out);
 }
 static inline uint32_t ucsi_command(struct QcomUcsi *u, int state, uint8_t *out, uint64_t control) {
-    u->state = state; u->polls = 0; u->polling = 0; u->cmd_had_error = 0;
+    u->state = state; u->polls = 0; u->polling = 0; u->cmd_had_error = 0; u->busy_polls = 0;
     return ucsi_write_request(u, out, control);
 }
 static inline void ucsi_apply_conn_status(struct QcomUcsi *u, uint32_t status) {
@@ -203,18 +204,24 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
     const uint8_t *mi = buffer + kUcsiOffMessageIn;
     u->cci = cci;
     if (!u->version) u->version = ucsi_get16(buffer + kUcsiOffVersion);
-    /* Check BUSY: during init/ready commands (non-PPM_RESET), issue CANCEL per UCSI 6.5.2. */
+    /* Check BUSY: poll briefly for transient PPM busy before escalating to CANCEL per UCSI 6.5.2. */
     if (cci & kUcsiCciBusy) {
         if (u->state == kUcsiPostEnableRead || u->state == kUcsiIndRead) {
-            u->state = kUcsiReady; u->polling = 0; return 0;
+            u->state = kUcsiReady; u->polling = 0; u->busy_polls = 0; return 0;
         }
         if (u->state != kUcsiResetting && u->state != kUcsiFirstRead && u->state != kUcsiReady &&
             u->state != kUcsiCancelling && u->state != kUcsiAckCancel) {
+            if (u->ready && ++u->busy_polls < kUcsiBusyGracePolls) {
+                u->polling = 1;
+                return 0;
+            }
+            u->busy_polls = 0;
             return ucsi_busy_cancel(u, out);
         }
         u->polling = u->state != kUcsiReady;
         return 0;
     }
+    u->busy_polls = 0;
     const uint32_t conn = (cci >> 1) & 0x7fu;
     if (conn >= 1u && conn <= 3u && !u->change_read && u->ready) {
         u->change_pending = 1;
@@ -310,7 +317,7 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
     case kUcsiAckEnable:
         if (cci & kUcsiCciAckComplete) {
             if (u->cmd_had_error) {u->state = kUcsiFailed; u->polling = 0; return 0;}
-            u->ready = 1;
+            u->ready = 1; u->recoveries = 0;
             u->state = kUcsiPostEnableRead; u->polls = 0; u->polling = 0;
             return ucsi_read_request(out);
         }
@@ -414,8 +421,15 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
 }
 /* A message of the USB-C owner. Returns the bytes to send. */
 static inline uint32_t ucsi_receive(struct QcomUcsi *u, const uint8_t *data, uint32_t length, uint8_t *out) {
-    if (length < 12 || ucsi_get32(data) != QCOM_UCSI_OWNER || u->state == kUcsiIdleOff || u->state == kUcsiFailed) return 0;
+    if (length < 12 || ucsi_get32(data) != QCOM_UCSI_OWNER || u->state == kUcsiIdleOff) return 0;
     const uint32_t opcode = ucsi_get32(data + 8);
+    if (u->state == kUcsiFailed) {
+        if (opcode != kUcsiOpNotify) return 0;
+        u->recoveries = 0; u->busy_polls = 0; u->ready = 0;
+        u->change_pending = 0; u->change_read = 0; u->pending_conn_change = 0;
+        u->state = kUcsiFirstRead; u->polls = 0; u->polling = 0;
+        return ucsi_read_request(out);
+    }
     if (opcode == kUcsiOpNotify) {
         if (u->state == kUcsiReady) u->state = kUcsiIndRead;
         return ucsi_read_request(out);
@@ -430,7 +444,16 @@ static inline uint32_t ucsi_receive(struct QcomUcsi *u, const uint8_t *data, uin
 /* Every kUcsiPollMs while polling is set. Returns the bytes to send. */
 static inline uint32_t ucsi_tick(struct QcomUcsi *u, uint8_t *out) {
     if (!u->polling) return 0;
-    if (++u->polls > kUcsiPollsPerCommand) {u->state = kUcsiFailed; u->polling = 0; return 0;}
+    if (++u->polls > kUcsiPollsPerCommand) {
+        if (u->ready && u->recoveries < kUcsiMaxRecoveries) {
+            u->errors++;
+            u->recoveries++;
+            u->ready = 0;
+            u->change_pending = 0; u->change_read = 0; u->pending_conn_change = 0;
+            return ucsi_command(u, kUcsiResetting, out, kUcsiReset);
+        }
+        u->state = kUcsiFailed; u->polling = 0; return 0;
+    }
     u->polling = 0;
     return ucsi_read_request(out);
 }

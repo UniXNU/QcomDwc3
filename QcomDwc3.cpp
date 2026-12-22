@@ -665,7 +665,7 @@ void wantRole(int role) {
 // charger firmware's online value until then, or if UCSI does not come up.
 void cableChanged() {
     int role = gVbusOn > 0 ? kRoleDevice : kRoleNone;
-    if (gUcsi.status_valid) {
+    if (gUcsi.status_valid && gUcsi.state != kUcsiFailed) {
         role = kRoleNone;
         if (gUcsi.connected && gUcsi.usb) {
             if (gUcsi.partner == kUcsiPartnerDfp) role = kRoleDevice;
