@@ -73,6 +73,7 @@ IOLock *gPhyMuxLock;
 GeniI2c gRetimerBus;
 bool gSuperSpeed, gRetimerReady, gDpModeActive, gDpFourLane, gDpReverse;
 uint16_t gRetimerId;
+uint8_t gRetimerMode = 0xffu;
 void stage(int value) {native_usb_stats[0] = (uint32_t)value;}
 bool mapRegion(Region &r, uint64_t pa, uint64_t bytes) {
     IODeviceMemory *d = IODeviceMemory::withRange(pa, bytes);
@@ -382,6 +383,7 @@ bool retimerApplyModeLocked(uint8_t mode, bool reverse) {
              retimerWrite(&gRetimerBus, se, 0xa0, 0x00) &&
              retimerWrite(&gRetimerBus, se, 0xa1, 0x04);
     }
+    if (ok) gRetimerMode = mode;
     native_usb_stats[32] = (ok ? 7u : 8u) << 16 | gRetimerId;
     return ok;
 }
@@ -1361,6 +1363,12 @@ void followOrientation() {
     if (gSuperSpeed && reverse != native_usb_stats[34]) {
         gSuperSpeed = superSpeedInit();
         if (!gSuperSpeed) selectUtmiClock();
+    } else if (gSuperSpeed && gRetimerReady) {
+        if (gPhyMuxLock) IOLockLock(gPhyMuxLock);
+        if (!__atomic_load_n(&gDpModeActive, __ATOMIC_ACQUIRE) && gRetimerMode == 0u) {
+            (void)retimerInit(reverse != 0u);
+        }
+        if (gPhyMuxLock) IOLockUnlock(gPhyMuxLock);
     }
 }
 // Power for the host tree. Without it the root ports fell back to kPowerStateSuspended during enumeration, the link went to U3 and the first
@@ -1517,7 +1525,16 @@ void enterHost() {
     else if (nub) {QcomDwc3Nub::route(nullptr); nub->terminate(kIOServiceSynchronous); nub->PMstop(); nub->release();}
 }
 void enterRole(int role) {
-    if (role == kRoleNone) return;
+    if (role == kRoleNone) {
+        if (gRetimerReady && !__atomic_load_n(&gDpModeActive, __ATOMIC_ACQUIRE)) {
+            if (gPhyMuxLock) IOLockLock(gPhyMuxLock);
+            if (!__atomic_load_n(&gDpModeActive, __ATOMIC_ACQUIRE) && gRetimerMode != 0u) {
+                (void)retimerApplyModeLocked(0u, false);
+            }
+            if (gPhyMuxLock) IOLockUnlock(gPhyMuxLock);
+        }
+        return;
+    }
     followOrientation();
     setCoreRole(role);
     if (role == kRoleHost) {
@@ -1776,11 +1793,12 @@ extern "C" size_t qcom_dwc3_format_diag(char *out, size_t cap) {
            (int)native_usb_stats[0], native_usb_stats[1], native_usb_stats[2], native_usb_stats[3], native_usb_stats[4],
            native_usb_stats[5], native_usb_stats[6], native_usb_stats[7], native_usb_stats[8], native_usb_stats[9],
            native_usb_stats[10], native_usb_stats[11], native_usb_stats[12], native_usb_stats[13]);
-    append("core: rst=%x dsts=%x dcfg=%x gctl=%x phy=%x start=%u power=%x load=%x ss_en=%u rev=%u retimer=%x pcs=%x ucsi=%x/%x/%x/%x\n",
+    append("core: rst=%x dsts=%x dcfg=%x gctl=%x phy=%x start=%u power=%x load=%x ss_en=%u rev=%u retimer=%x rm=%u pcs=%x ucsi=%x/%x/%x/%x cam=%x\n",
            native_usb_stats[14], native_usb_stats[15], native_usb_stats[16], native_usb_stats[17], native_usb_stats[18],
            native_usb_stats[19], native_usb_stats[20], native_usb_stats[21], gSuperSpeed ? 1u : 0u,
-           native_usb_stats[34], native_usb_stats[32], native_usb_stats[33],
-           native_usb_stats[40], native_usb_stats[41], native_usb_stats[42], native_usb_stats[43]);
+           native_usb_stats[34], native_usb_stats[32], (unsigned)gRetimerMode, native_usb_stats[33],
+           native_usb_stats[40], native_usb_stats[41], native_usb_stats[42], native_usb_stats[43],
+           (unsigned)gUcsi.cam_supported);
     append("role: r=%x n=%u xhci=%x trans=%u host_act=%u quirks=%x ss_arg=%u ho=%u smmu_m0=%u cnr=%x/%ums pm=%u/%u/%u/%u/%u/%u/%u u3=%u/%u/%u lohi=%u/%u dp=%u/%u/%u\n",
            native_usb_stats[44], native_usb_stats[45], native_usb_stats[46],
            transitioning ? 1u : 0u, hostActive ? 1u : 0u, gHostQuirksApplied,

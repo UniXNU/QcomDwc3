@@ -21,7 +21,13 @@ struct Ppm {
     bool busyOnce = false;
     bool strictAckViolation = false;
     bool ccPending = false;
+    bool altNotSupported = false;
+    bool camNotSupported = false;
+    uint16_t alt_svid = 0xff01u;
+    uint8_t cam_mask = 0x01u;
     uint32_t pending = 0;
+    uint32_t post_ack_status = 0;
+    bool has_post_ack_status = false;
     uint8_t msg_in[16] = {};
 
     void write(uint64_t c) {
@@ -33,7 +39,14 @@ struct Ppm {
             if ((c & (1ull << 16)) && (c & (1ull << 17))) strictAckViolation = true;
             cci = kUcsiCciAckComplete;
             if (c & (1ull << 17)) ccPending = false;
-            if (c & (1ull << 16)) { pending = 0; status &= ~(1u << 14); }
+            if (c & (1ull << 16)) {
+                pending = 0;
+                status &= ~(1u << 14);
+                if (has_post_ack_status) {
+                    status = post_ack_status;
+                    has_post_ack_status = false;
+                }
+            }
             cci |= pending;
             return;
         }
@@ -70,6 +83,17 @@ struct Ppm {
         } else if (cmd == 0x07) {
             cci = kUcsiCciCommandComplete;
             ucsi_put32(msg_in, conn_cap);
+            ccPending = true;
+        } else if (cmd == 0x0c) {
+            cci = altNotSupported ? (kUcsiCciNotSupported | kUcsiCciCommandComplete) : kUcsiCciCommandComplete;
+            if (!altNotSupported) {
+                msg_in[0] = (uint8_t)(alt_svid & 0xffu);
+                msg_in[1] = (uint8_t)(alt_svid >> 8);
+            }
+            ccPending = true;
+        } else if (cmd == 0x0d) {
+            cci = camNotSupported ? (kUcsiCciNotSupported | kUcsiCciCommandComplete) : kUcsiCciCommandComplete;
+            if (!camNotSupported) msg_in[0] = cam_mask;
             ccPending = true;
         } else if (cmd == 0x12) {
             cci = kUcsiCciCommandComplete;
@@ -157,9 +181,12 @@ int main() {
         for (uint8_t c = 1; c <= p.num_connectors; ++c) {
             assert(p.log[i++] == (kUcsiCmdGetConnCap | ((uint64_t)c << 16)));
             assert(p.log[i++] == kUcsiAckCommand);
+            assert(p.log[i++] == (kUcsiCmdGetAltModes | ((uint64_t)c << 24) | (1ull << 40)));
+            assert(p.log[i++] == kUcsiAckCommand);
             assert(p.log[i++] == (0x12ull | ((uint64_t)c << 16)));
             assert(p.log[i++] == kUcsiAckCommand);
         }
+        assert(u.init_alt_svid == 0xff01u);
         const uint64_t expect_ntfy = (buffer == 48u)
             ? 0xdbe70000ull
             : (0xdbe70000ull | (1ull << 32) | (1ull << 19));
@@ -183,13 +210,17 @@ int main() {
         assert(u.state == kUcsiReady && p.log.back() == kUcsiAckCommand);
         p.cci = 0;
 
-        // Connector change (disconnect): GET_CONNECTOR_STATUS -> ACK_CC -> ACK_CI.
+        // Connector change (disconnect): GET_CONNECTOR_STATUS -> ACK_CC -> GET_CAM_SUPPORTED -> ACK_CC -> ACK_CI -> post-ACK GET_CONNECTOR_STATUS -> ACK_CC.
         p.status = 0;
         p.pending = 1u << 1;
         run(u, p, ucsi_receive(&u, ind, 12, out), out);
-        assert(u.state == kUcsiReady && !u.connected && u.changes == 1 && p.pending == 0);
-        assert(p.log[p.log.size() - 2] == kUcsiAckCommand);
-        assert(p.log[p.log.size() - 1] == kUcsiAckChange);
+        assert(u.state == kUcsiReady && !u.connected && u.changes == 1 && p.pending == 0 && u.cam_supported == 0x01u);
+        assert(p.log[p.log.size() - 6] == kUcsiAckCommand);
+        assert(p.log[p.log.size() - 5] == (kUcsiCmdGetCamSup | (1ull << 16)));
+        assert(p.log[p.log.size() - 4] == kUcsiAckCommand);
+        assert(p.log[p.log.size() - 3] == kUcsiAckChange);
+        assert(p.log[p.log.size() - 2] == (0x12ull | (1ull << 16)));
+        assert(p.log[p.log.size() - 1] == kUcsiAckCommand);
     }
 
     // 2. BUSY during GET_CAPABILITY triggers UCSI 6.5.2 CANCEL -> ACK_CC -> failure cleanly.
@@ -401,6 +432,30 @@ int main() {
         assert(n > 0 && u.state == kUcsiFirstRead);
         run(u, p, n, out);
         assert(u.state == kUcsiReady && u.partner == kUcsiPartnerUfp && u.usb == 1);
+    }
+
+    // 10. NOT_SUPPORTED on GET_ALTERNATE_MODES and GET_CAM_SUPPORTED is non-fatal (0 errors),
+    //     and a status transition occurring right before ACK_CI is captured by post-ACK GET_CONNECTOR_STATUS.
+    {
+        Ppm p;
+        p.buffer = 48;
+        p.altNotSupported = true;
+        p.camNotSupported = true;
+        p.status = 0;
+        QcomUcsi u;
+        uint8_t in[QCOM_UCSI_MAX_MESSAGE], out[QCOM_UCSI_MAX_MESSAGE];
+        run(u, p, ucsi_start(&u, out), out);
+        assert(u.state == kUcsiReady && u.errors == 0 && u.init_alt_svid == 0 && !u.connected);
+        // Simulate hotplug: initial status shows connected without PD/altmode yet,
+        // while PD+UFP+AltMode finishes right as ACK_CI clears the change bit.
+        p.status = (1u << 14) | (1u << 19) | (1u << 21);
+        p.post_ack_status = (1u << 19) | (3u << 16) | (1u << 21) | (1u << 22) | ((uint32_t)kUcsiPartnerUfp << 29);
+        p.has_post_ack_status = true;
+        p.pending = 1u << 1;
+        run(u, p, ucsi_receive(&u, in, p.notify(in), out), out);
+        assert(u.state == kUcsiReady && u.errors == 0 && u.changes == 1);
+        assert(u.connected && u.power_op_mode == kUcsiPwrOpModePd && u.partner == kUcsiPartnerUfp);
+        assert((u.status & (1u << 22)) != 0u);
     }
 
     puts("PASS QcomUcsi tests");
