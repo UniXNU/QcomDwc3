@@ -461,12 +461,31 @@ bool superSpeedInit(bool hostMode = false) {
     Region tlmm = {};
     if (!mapRegion(tlmm, 0xf100000, 0x10000)) return false;
     const bool reverse = tlmm.va[(11 * 0x1000 + 4) / 4] & 1u;                   // orientation-gpios, tlmm 11, active high
-    native_usb_stats[34] = reverse;
     tlmm.map->release();
     if (gPhyMuxLock) IOLockLock(gPhyMuxLock);
-    const bool ok = gDpModeActive ? false : (retimerInit(reverse, hostMode) && qmpInit(reverse));
+    // DisplayPort may have taken the PHY since the caller looked: then its mode change set the PHY up and USB 3 is as it was.
+    bool ok = gSuperSpeed;
+    if (!gDpModeActive) {
+        native_usb_stats[34] = reverse;
+        ok = retimerInit(reverse, hostMode) && qmpInit(reverse);
+    }
     if (gPhyMuxLock) IOLockUnlock(gPhyMuxLock);
     return ok;
+}
+// DisplayPort on all four lanes stops the USB 3 half of the combo PHY. The mode bits alone do not start it again: like Linux's
+// qmp_combo_reconfigure_phy, reset the PHY, load its tables and start it. Otherwise there is no PIPE clock, and the controller stays "not
+// ready" with nothing on the bus until a reboot. Called with gPhyMuxLock held, before the DisplayPort half is set up.
+void restoreUsb3Phy(bool reverse) {
+    if (!gSuperSpeed) return;
+    gSuperSpeed = qmpInit(reverse);
+    if (!gScratch.va) return;
+    if (gSuperSpeed) {
+        gScratch.va[0x8 / 4] = gScratch.va[0x8 / 4] | 1u << 8; barrier(); IOSleep(1);   // gate the clock while it changes
+        selectPipeClock();
+    } else {
+        IOLog("dwc3: USB 3 PHY did not restart after DisplayPort, USB 2 only\n");
+        selectUtmiClock();
+    }
 }
 Region gSmmu;
 // Apple's controller driver does no cache maintenance: Apple's fabric is coherent. Here coherence comes from the SMMU's output
@@ -1358,11 +1377,13 @@ void setCoreRole(int role) {
         } else {
             reinitEusb2ForRole(true);
         }
-        if (gSuperSpeed && !dp4Lane) {
+        if (gPhyMuxLock) IOLockLock(gPhyMuxLock);   // DisplayPort changes the PHY's mode and this clock on its own thread
+        if (gSuperSpeed && !(__atomic_load_n(&gDpModeActive, __ATOMIC_ACQUIRE) && __atomic_load_n(&gDpFourLane, __ATOMIC_ACQUIRE))) {
             selectPipeClock();
         } else {
             selectUtmiClock();
         }
+        if (gPhyMuxLock) IOLockUnlock(gPhyMuxLock);
     } else {
         reinitEusb2ForRole(false);
     }
@@ -1664,6 +1685,8 @@ extern "C" int qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse) 
         ok = rcg(0x39070, 0) && branch(0x39060) && branch(0x39064);
     }
     if (ok) {
+        if (gDpModeActive && gDpFourLane && !(dpActive && fourLane)) restoreUsb3Phy(reverse);
+        native_usb_stats[34] = reverse;             // followOrientation compares the plug with what the PHY was last given
         __atomic_store_n(&gDpFourLane, dpActive ? fourLane : false, __ATOMIC_RELEASE);
         __atomic_store_n(&gDpReverse, dpActive ? reverse : false, __ATOMIC_RELEASE);
         __atomic_store_n(&gDpModeActive, dpActive, __ATOMIC_RELEASE);
