@@ -598,6 +598,8 @@ bool smmuIdentity() {
 class QcomDwc3Nub;
 static QcomDwc3Nub *volatile gActiveNub;
 static bool gLineAttached;
+static QcomDwc3HostTracker gUsbHostTracker = {1u, 0u, 0u, 0u, 0u, 0u};
+static void observeDeviceIrq(QcomDwc3Nub *nub);
 class QcomDwc3Nub : public IOService {
     OSDeclareDefaultStructors(QcomDwc3Nub)
     IOInterruptAction action = nullptr;
@@ -608,6 +610,7 @@ class QcomDwc3Nub : public IOService {
         QcomDwc3Nub *self = gActiveNub;
         native_usb_stats[11] = native_usb_stats[11] + 1;
         if (self && self->action) self->action(self->target, self->refcon, self, 0);
+        observeDeviceIrq(self);
     }
     void unmask() {if (gActiveNub == this) armcpu_spi_mask(kIrq, !enabled);}
 public:
@@ -680,11 +683,13 @@ public:
     IOReturn XDCI_POWER_ON() override {
         native_usb_stats[12] = native_usb_stats[12] + 1;
         vbusOverride(true);
+        qcom_dwc3_host_tracker_set_power(&gUsbHostTracker, true);
         native_usb_stats[15] = read(0x70c);
         return kIOReturnSuccess;
     }
     IOReturn XDCI_POWER_OFF() override {
         native_usb_stats[13] = native_usb_stats[13] + 1;
+        qcom_dwc3_host_tracker_set_power(&gUsbHostTracker, false);
         vbusOverride(false);
         return kIOReturnSuccess;
     }
@@ -694,6 +699,7 @@ public:
         fields[0] = 1; fields[1] = 0; fields[2] = 4; fields[3] = 4;
     }
     IOReturn XDCI_CONTROLLER_RESET() override {
+        qcom_dwc3_host_tracker_controller_reset(&gUsbHostTracker);
         const IOReturn result = AppleUSBXDCI::XDCI_CONTROLLER_RESET();
         native_usb_stats[14] = (uint32_t)result;
         if (result != kIOReturnSuccess) return result;
@@ -1218,6 +1224,21 @@ int gRoleWanted, gRoleApplied, gCoreRole = kRoleDevice;
 bool gForceHost;
 QcomDwc3Nub *gDeviceNub, *gHostNub;
 QcomDwc3Xhci *gHost;
+static void observeDeviceIrq(QcomDwc3Nub *nub) {
+    if (!nub || nub != gDeviceNub || !gGlobals.va) return;
+    if (!__atomic_load_n(&gUsbHostTracker.device_role, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&gUsbHostTracker.powered_on, __ATOMIC_ACQUIRE)) return;
+    const uint32_t gen = __atomic_load_n(&gUsbHostTracker.session_gen, __ATOMIC_ACQUIRE);
+    if (gen == 0u || __atomic_load_n(&gUsbHostTracker.latched_gen, __ATOMIC_ACQUIRE) == gen) return;
+    if (__atomic_load_n(&gCoreTransitioning, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gHostRoleActive, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gCoreRole, __ATOMIC_ACQUIRE) != kRoleDevice) return;
+    const uint32_t dcfg = gGlobals.va[0x700 / 4];
+    const uint32_t dctl = gGlobals.va[0x704 / 4];
+    const uint32_t dsts = gGlobals.va[0x70c / 4];
+    const uint32_t dalepena = gGlobals.va[0x720 / 4];
+    (void)qcom_dwc3_host_tracker_observe_regs(&gUsbHostTracker, dcfg, dctl, dsts, dalepena);
+}
 void wantRole(int role) {
     if (!gRoleLock) return;
     IOLockLock(gRoleLock);
@@ -1256,6 +1277,7 @@ void forceHostThread(void *seconds, wait_result_t) {
 }
 void leaveRole(int role) {
     if (role == kRoleDevice && gController) {
+        qcom_dwc3_host_tracker_set_role(&gUsbHostTracker, false);
         IOService::getResourceService()->removeProperty("AppleUSBCableType");
         // The family stops the bus through XDCI_POWER_OFF; with no description from configd yet the bus was never on and it does not come.
         const uint32_t before = native_usb_stats[13];
@@ -1338,6 +1360,7 @@ void applyDwc3HostQuirks(bool host) {
 // __dwc3_set_mode, with the PHYs reset in the order the board's UEFI host driver uses.
 void setCoreRole(int role) {
     if (gCoreRole == role) return;
+    if (role != kRoleDevice) qcom_dwc3_host_tracker_set_role(&gUsbHostTracker, false);
     __atomic_store_n(&gCoreTransitioning, 1u, __ATOMIC_RELEASE);
     volatile uint32_t *gctl = gGlobals.va + 0x110 / 4;
     const uint32_t q = hostQuirksMask();
@@ -1389,8 +1412,9 @@ void setCoreRole(int role) {
         IOSleep(20);
         waitXhciCnrClear();
     }
-    gCoreRole = role;
+    __atomic_store_n(&gCoreRole, role, __ATOMIC_RELEASE);
     gDeviceStackAllowed = (role == kRoleDevice);
+    if (role == kRoleDevice) qcom_dwc3_host_tracker_set_role(&gUsbHostTracker, true);
     __atomic_store_n(&gHostRoleActive, toHost, __ATOMIC_RELEASE);
     __atomic_store_n(&gCoreTransitioning, 0u, __ATOMIC_RELEASE);
 }
@@ -1567,6 +1591,7 @@ void enterHost() {
 }
 void enterRole(int role) {
     if (role == kRoleNone) {
+        qcom_dwc3_host_tracker_set_role(&gUsbHostTracker, false);
         if (gRetimerReady && !__atomic_load_n(&gDpModeActive, __ATOMIC_ACQUIRE)) {
             if (gPhyMuxLock) IOLockLock(gPhyMuxLock);
             if (!__atomic_load_n(&gDpModeActive, __ATOMIC_ACQUIRE) && (gRetimerPowered || gRetimerMode != 0u)) {
@@ -1583,6 +1608,7 @@ void enterRole(int role) {
         enterHost();
     } else {
         if (!gController) return;
+        qcom_dwc3_host_tracker_set_role(&gUsbHostTracker, true);
         QcomDwc3Nub::route(gDeviceNub);
         // A USB host on the cable: lockdownd's launch event, then the family goes on the bus when configd's description arrives.
         IOService::getResourceService()->setProperty("AppleUSBCableType", "USBHost");
@@ -1640,6 +1666,7 @@ void roleThread(void *, wait_result_t) {
 }
 extern "C" void qcom_dwc3_vbus(int online) {
     gVbusOn = online != 0;
+    qcom_dwc3_host_tracker_set_vbus(&gUsbHostTracker, gVbusOn, &gUcsi);
     cableChanged();
 }
 // Board DisplayPort Alt-Mode coordination: shares PS5169 retimer and QMP COM PHY safely with USB3.
@@ -1689,8 +1716,28 @@ extern "C" int qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse) 
     return ok ? 0 : -5;
 }
 extern "C" void qcom_dwc3_host_load(int result) {native_usb_stats[46] = (uint32_t)result << 16;}
+extern "C" bool qcom_dwc3_usb_host_attached(void) {
+    const bool canReadRegs = gGlobals.va != nullptr &&
+                             !__atomic_load_n(&gCoreTransitioning, __ATOMIC_ACQUIRE) &&
+                             !__atomic_load_n(&gHostRoleActive, __ATOMIC_ACQUIRE) &&
+                             __atomic_load_n(&gCoreRole, __ATOMIC_ACQUIRE) == kRoleDevice &&
+                             __atomic_load_n(&gUsbHostTracker.device_role, __ATOMIC_ACQUIRE) &&
+                             __atomic_load_n(&gUsbHostTracker.powered_on, __ATOMIC_ACQUIRE);
+    uint32_t dcfg = 0, dctl = 0, dsts = 0, dalepena = 0;
+    if (canReadRegs) {
+        dcfg = gGlobals.va[0x700 / 4];
+        dctl = gGlobals.va[0x704 / 4];
+        dsts = gGlobals.va[0x70c / 4];
+        dalepena = gGlobals.va[0x720 / 4];
+    }
+    return qcom_dwc3_host_tracker_attached(&gUsbHostTracker, &gUcsi, canReadRegs,
+                                           dcfg, dctl, dsts, dalepena);
+}
 // The USB-C owner on the PMIC channel; the board's battery service owns the channel and its work loop, and calls these there.
-extern "C" uint32_t qcom_ucsi_start(uint8_t *out) {return ucsi_start(&gUcsi, out);}
+extern "C" uint32_t qcom_ucsi_start(uint8_t *out) {
+    qcom_dwc3_host_tracker_reset_ucsi(&gUsbHostTracker);
+    return ucsi_start(&gUcsi, out);
+}
 static void ucsiStats() {
     native_usb_stats[40] = (uint32_t)gUcsi.state | gUcsi.version << 16;
     native_usb_stats[41] = gUcsi.status;
@@ -1699,6 +1746,7 @@ static void ucsiStats() {
 }
 extern "C" uint32_t qcom_ucsi_receive(const uint8_t *data, uint32_t length, uint8_t *out) {
     const uint32_t n = ucsi_receive(&gUcsi, data, length, out);
+    qcom_dwc3_host_tracker_sync_ucsi(&gUsbHostTracker, &gUcsi);
     ucsiStats();
     if (gUcsi.state == kUcsiReady && !n) cableChanged();
     return n;
@@ -1710,11 +1758,15 @@ extern "C" uint32_t qcom_ucsi_tick(uint8_t *out) {
 }
 extern "C" bool qcom_ucsi_polling(void) {return gUcsi.polling != 0;}
 extern "C" uint32_t qcom_ucsi_request_data_host(uint8_t *out) {
+    ucsi_set_usb_host_attached(&gUcsi, qcom_dwc3_usb_host_attached() ? 1 : 0);
     const uint32_t bytes = ucsi_request_data_host(&gUcsi, out);
     ucsiStats();
     return bytes;
 }
-extern "C" int qcom_ucsi_data_host(void) {return ucsi_data_host(&gUcsi);}
+extern "C" int qcom_ucsi_data_host(void) {
+    ucsi_set_usb_host_attached(&gUcsi, qcom_dwc3_usb_host_attached() ? 1 : 0);
+    return ucsi_data_host(&gUcsi);
+}
 extern "C" bool qcom_ucsi_connection(uint32_t *generation, uint32_t *status) {
     if (!gUcsi.status_valid || !gUcsi.ready || gUcsi.state == kUcsiFailed) return false;
     *generation = gUcsi.connection_generation;
@@ -1755,7 +1807,8 @@ extern "C" void qcom_dwc3_publish(void) {
             // usb-host-only=1, for bring-up: the host role from boot, without the device controller.
             stage(10);
             gDeviceStackAllowed = false;
-            gCoreRole = kRoleNone;
+            __atomic_store_n(&gCoreRole, kRoleNone, __ATOMIC_RELEASE);
+            qcom_dwc3_host_tracker_set_role(&gUsbHostTracker, false);
             gRoleApplied = kRoleNone;
             gForceHost = true;
             thread_t thread = nullptr;
@@ -1787,9 +1840,10 @@ extern "C" void qcom_dwc3_publish(void) {
         QcomDwc3Xdci *controller = OSTypeAlloc(QcomDwc3Xdci);
         if (!controller || !controller->init()) {stage(-14); break;}
         if (!controller->attach(nub)) {stage(-15); break;}
+        qcom_dwc3_host_tracker_set_role(&gUsbHostTracker, true);
         const bool started = controller->start(nub);
         native_usb_stats[19] = started;
-        if (!started) {stage(-16); break;}
+        if (!started) {qcom_dwc3_host_tracker_set_role(&gUsbHostTracker, false); stage(-16); break;}
         stage(11);
         gController = controller;
         gDeviceNub = nub;
@@ -1840,7 +1894,7 @@ extern "C" size_t qcom_dwc3_format_diag(char *out, size_t cap) {
            native_usb_stats[34], native_usb_stats[32], (unsigned)gRetimerMode, native_usb_stats[33],
            native_usb_stats[40], native_usb_stats[41], native_usb_stats[42], native_usb_stats[43],
            (unsigned)gUcsi.cam_supported);
-    append("role: r=%x n=%u xhci=%x trans=%u host_act=%u quirks=%x ss_arg=%u ho=%u smmu_m0=%u cnr=%x/%ums tree=%u pm=%u/%u/%u/%u/%u/%u/%u u3=%u/%u/%u lohi=%u/%u dp=%u/%u/%u\n",
+    append("role: r=%x n=%u xhci=%x trans=%u host_act=%u quirks=%x ss_arg=%u ho=%u smmu_m0=%u cnr=%x/%ums tree=%u pm=%u/%u/%u/%u/%u/%u/%u u3=%u/%u/%u lohi=%u/%u dp=%u/%u/%u usb_host=%u\n",
            native_usb_stats[44], native_usb_stats[45], native_usb_stats[46],
            transitioning ? 1u : 0u, hostActive ? 1u : 0u, gHostQuirksApplied,
            gUsbSsDisabled ? 0u : 1u, gUsbHostOnly ? 1u : 0u, gSmmuCoherentM0 ? 1u : 0u,
@@ -1850,7 +1904,8 @@ extern "C" size_t qcom_dwc3_format_diag(char *out, size_t cap) {
            gXhciLoHi ? 1u : 0u, gXhciMixed64 ? 1u : 0u,
            __atomic_load_n(&gDpModeActive, __ATOMIC_ACQUIRE) ? 1u : 0u,
            __atomic_load_n(&gDpFourLane, __ATOMIC_ACQUIRE) ? 1u : 0u,
-           __atomic_load_n(&gDpReverse, __ATOMIC_ACQUIRE) ? 1u : 0u);
+           __atomic_load_n(&gDpReverse, __ATOMIC_ACQUIRE) ? 1u : 0u,
+           qcom_dwc3_usb_host_attached() ? 1u : 0u);
     if (gGlobals.va && !transitioning) {
         append("dwc3: ver=%x type=%x gsbus=%x/%x gctl=%x gsts=%x guctl1=%x guctl=%x guctl2=%x guctl3=%x u2phy=%x u3pipe=%x lluctl=%x gfladj=%x ltssm=%x\n",
                gGlobals.va[0x1a0 / 4], gGlobals.va[0x1a4 / 4],

@@ -20,7 +20,8 @@ SM8550 routes one interrupt line to interrupter 0. The subclass services interru
 
 - `qcom_dwc3_bring_up()`, `qcom_dwc3_publish()`: called by the board's USB probe.
 - `qcom_dwc3_vbus(int)`: the charger's online value.
-- `qcom_ucsi_start()`, `qcom_ucsi_receive()`, `qcom_ucsi_tick()`, `qcom_ucsi_polling()`: UCSI over the charger's GLINK channel.
+- `qcom_dwc3_usb_host_attached()`: true while an external USB host is actively enumerated on the DWC3 device controller; while true, `qcom_ucsi_request_data_host()` refuses `SET_UOR(DFP)` (`DR_Swap`) and `qcom_ucsi_data_host()` returns `-16` (`-EBUSY`).
+- `qcom_ucsi_start()`, `qcom_ucsi_receive()`, `qcom_ucsi_tick()`, `qcom_ucsi_polling()`, `qcom_ucsi_request_data_host()`, `qcom_ucsi_data_host()`, `qcom_ucsi_connection()`: UCSI over the charger's GLINK channel.
 - Boot argument `usb`: 1 runs the driver, 2 adds register sampling, 3 also takes the controller off the bus and back once.
 - Boot arguments `usb-host=<s>` and `usb-back=<s>`: force host mode after a delay, then return to the cable's role.
 - Boot argument `usb-ss=0`: USB 2 only on the same cable.
