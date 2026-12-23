@@ -12,6 +12,9 @@
  * comes back in out. */
 #ifndef QCOM_UCSI_H
 #define QCOM_UCSI_H
+#ifndef __cplusplus
+#include <stdbool.h>
+#endif
 #include <stdint.h>
 #include <string.h>
 #define QCOM_UCSI_OWNER 32779u
@@ -101,6 +104,7 @@ struct QcomUcsi {
     int change_pending, change_read;   /* connector change latched; status read and awaiting ACK_CI */
     int connected, partner, usb, status_valid;   /* latest GET_CONNECTOR_STATUS */
     int data_host_requested, data_host_error, connect_change_latched;
+    int usb_host_attached;   /* external USB host active on DWC3 XDCI; blocks SET_UOR(DFP) */
     /* UCSI 1.2/2.0 metadata & recovery tracking */
     uint8_t num_connectors, init_conn_idx, active_conn, pending_conn_change;
     uint16_t features;
@@ -175,6 +179,7 @@ static inline void ucsi_apply_conn_status(struct QcomUcsi *u, uint32_t status) {
     const int connected = (int)((status >> 19) & 1u);
     const int connect_change = (int)((status >> 14) & 1u);
     if (!u->status_valid || connected != u->connected || (connect_change && !u->connect_change_latched)) {
+        if (u->status_valid) u->usb_host_attached = 0;
         u->connection_generation++;
         u->data_host_requested = u->data_host_error = 0;
     }
@@ -186,6 +191,7 @@ static inline void ucsi_apply_conn_status(struct QcomUcsi *u, uint32_t status) {
     u->usb = (int)((status >> 21) & 1u);
     u->partner = (int)(status >> 29);
     u->status_valid = 1;
+    if (!u->connected || u->partner != kUcsiPartnerDfp) u->usb_host_attached = 0;
     if (!u->connected) {u->data_host_requested = 0; u->data_host_error = 0;}
 }
 static inline uint32_t ucsi_after_cancel_or_err(struct QcomUcsi *u, int state, uint8_t *out) {
@@ -581,11 +587,16 @@ static inline uint32_t ucsi_tick(struct QcomUcsi *u, uint8_t *out) {
     u->polling = 0;
     return ucsi_read_request(out);
 }
+static inline void ucsi_set_usb_host_attached(struct QcomUcsi *u, int attached) {
+    u->usb_host_attached = attached ? 1 : 0;
+}
 /* MiPPS authentication uses the host data role. SET_UOR leaves the power role
- * and the firmware's PD/PPS contract unchanged. */
+ * and the firmware's PD/PPS contract unchanged. Refuse DR_Swap while an
+ * external USB host is actively attached to the DWC3 device controller. */
 static inline uint32_t ucsi_request_data_host(struct QcomUcsi *u, uint8_t *out) {
     if (u->state != kUcsiReady || !u->connected || u->data_host_requested || u->data_host_error ||
-        u->power_op_mode != kUcsiPwrOpModePd || u->partner != kUcsiPartnerDfp) return 0;
+        u->power_op_mode != kUcsiPwrOpModePd || u->partner != kUcsiPartnerDfp ||
+        u->usb_host_attached) return 0;
     u->data_host_requested = 1;
     return ucsi_command(u, kUcsiSetDataHost, out, kUcsiDataHost);
 }
@@ -593,6 +604,160 @@ static inline int ucsi_data_host(const struct QcomUcsi *u) {
     if (u->state == kUcsiFailed || u->data_host_error) return -95;
     if (!u->status_valid || u->state != kUcsiReady) return 0;
     if (!u->connected) return -107;
-    return u->partner == kUcsiPartnerUfp ? 1 : 0;
+    if (u->partner == kUcsiPartnerUfp) return 1;
+    if (u->usb_host_attached) return -16;
+    return 0;
 }
+
+/* Synopsys DWC3 device register fields (offsets from kCore + 0xc000:
+ * DCFG=0x700, DCTL=0x704, DSTS=0x70c, DALEPENA=0x720) used to detect an
+ * actively enumerated external USB host without false positives on chargers. */
+enum : uint32_t {
+    kDwc3DcfgDevAddrShift = 3u,
+    kDwc3DcfgDevAddrMask = 0x7fu << 3,
+    kDwc3DctlRunStop = 1u << 31,
+    kDwc3DctlCsftRst = 1u << 30,
+    kDwc3DstsSpeedMask = 0x7u,
+    kDwc3DstsSpeedSs = 4u,
+    kDwc3DstsSpeedSsp = 5u,
+    kDwc3DstsLinkShift = 18u,
+    kDwc3DstsLinkMask = 0xfu,
+    kDwc3DstsLinkDisconnected = 4u,
+    kDwc3DstsLinkRxDet = 5u,
+    kDwc3DstsLinkSsInactive = 6u,
+    kDwc3DstsDevCtrlHlt = 1u << 22,
+    kDwc3DalepenaNonEp0Mask = ~0x3u
+};
+struct QcomDwc3HostTracker {
+    volatile uint32_t session_gen;   /* non-zero; bumped on disconnect, power-off, reset, or role exit */
+    volatile uint32_t latched_gen;   /* matches session_gen once a USB host enumerated in this session */
+    volatile uint32_t device_role;   /* 1 while DWC3 core is in device role */
+    volatile uint32_t powered_on;    /* 1 while XDCI_POWER_ON is active (0 after XDCI_POWER_OFF/sleep) */
+    volatile uint32_t vbus_off;      /* 1 when VBUS is explicitly 0 (fallback when UCSI is unavailable) */
+    volatile uint32_t ucsi_gen;      /* last valid UCSI connection_generation observed */
+};
+static inline void qcom_dwc3_host_tracker_init(struct QcomDwc3HostTracker *t) {
+    __atomic_store_n(&t->session_gen, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&t->latched_gen, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&t->device_role, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&t->powered_on, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&t->vbus_off, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&t->ucsi_gen, 0u, __ATOMIC_RELEASE);
+}
+static inline void qcom_dwc3_host_tracker_invalidate(struct QcomDwc3HostTracker *t) {
+    uint32_t next = __atomic_add_fetch(&t->session_gen, 1u, __ATOMIC_ACQ_REL);
+    if (next == 0u) next = __atomic_add_fetch(&t->session_gen, 1u, __ATOMIC_ACQ_REL);
+    (void)next;
+}
+static inline void qcom_dwc3_host_tracker_set_role(struct QcomDwc3HostTracker *t, bool in_device_role) {
+    if (!in_device_role) {
+        __atomic_store_n(&t->device_role, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&t->powered_on, 0u, __ATOMIC_RELEASE);
+        qcom_dwc3_host_tracker_invalidate(t);
+    } else {
+        __atomic_store_n(&t->device_role, 1u, __ATOMIC_RELEASE);
+    }
+}
+static inline void qcom_dwc3_host_tracker_set_power(struct QcomDwc3HostTracker *t, bool on) {
+    if (!on) {
+        __atomic_store_n(&t->powered_on, 0u, __ATOMIC_RELEASE);
+        qcom_dwc3_host_tracker_invalidate(t);
+    } else {
+        __atomic_store_n(&t->powered_on, 1u, __ATOMIC_RELEASE);
+    }
+}
+static inline void qcom_dwc3_host_tracker_controller_reset(struct QcomDwc3HostTracker *t) {
+    qcom_dwc3_host_tracker_invalidate(t);
+}
+static inline void qcom_dwc3_host_tracker_reset_ucsi(struct QcomDwc3HostTracker *t) {
+    __atomic_store_n(&t->ucsi_gen, 0u, __ATOMIC_RELEASE);
+}
+static inline void qcom_dwc3_host_tracker_set_vbus(struct QcomDwc3HostTracker *t, int online,
+                                                   const struct QcomUcsi *u) {
+    const uint32_t off = (online == 0) ? 1u : 0u;
+    __atomic_store_n(&t->vbus_off, off, __ATOMIC_RELEASE);
+    const bool ucsi_ok = (u && u->status_valid && u->state != kUcsiFailed);
+    if (off && !ucsi_ok) qcom_dwc3_host_tracker_invalidate(t);
+}
+static inline void qcom_dwc3_host_tracker_sync_ucsi(struct QcomDwc3HostTracker *t,
+                                                    const struct QcomUcsi *u) {
+    if (!u || !u->status_valid || u->state == kUcsiFailed) {
+        if (__atomic_load_n(&t->vbus_off, __ATOMIC_ACQUIRE)) qcom_dwc3_host_tracker_invalidate(t);
+        return;
+    }
+    const uint32_t gen = u->connection_generation;
+    const uint32_t prev = __atomic_exchange_n(&t->ucsi_gen, gen, __ATOMIC_ACQ_REL);
+    if (prev != 0u && prev != gen) qcom_dwc3_host_tracker_invalidate(t);
+    if (!u->connected || u->partner != kUcsiPartnerDfp) qcom_dwc3_host_tracker_invalidate(t);
+}
+static inline bool qcom_dwc3_regs_disconnected(uint32_t dcfg, uint32_t dctl,
+                                               uint32_t dsts, uint32_t dalepena) {
+    if (dcfg == 0xffffffffu || dctl == 0xffffffffu || dsts == 0xffffffffu || dalepena == 0xffffffffu) return false;
+    if (!(dctl & kDwc3DctlRunStop) || (dctl & kDwc3DctlCsftRst) || (dsts & kDwc3DstsDevCtrlHlt)) return true;
+    const uint32_t speed = dsts & kDwc3DstsSpeedMask;
+    const uint32_t link = (dsts >> kDwc3DstsLinkShift) & kDwc3DstsLinkMask;
+    const bool ss = (speed == kDwc3DstsSpeedSs || speed == kDwc3DstsSpeedSsp);
+    return link == kDwc3DstsLinkDisconnected ||
+           (ss && (link == kDwc3DstsLinkRxDet || link == kDwc3DstsLinkSsInactive));
+}
+static inline bool qcom_dwc3_regs_host_enumerated(uint32_t dcfg, uint32_t dctl,
+                                                  uint32_t dsts, uint32_t dalepena) {
+    if (dcfg == 0xffffffffu || dctl == 0xffffffffu || dsts == 0xffffffffu || dalepena == 0xffffffffu) return false;
+    if (qcom_dwc3_regs_disconnected(dcfg, dctl, dsts, dalepena)) return false;
+    if (((dcfg & kDwc3DcfgDevAddrMask) >> kDwc3DcfgDevAddrShift) != 0u) return true;
+    if ((dalepena & kDwc3DalepenaNonEp0Mask) != 0u) return true;
+    const uint32_t speed = dsts & kDwc3DstsSpeedMask;
+    const uint32_t link = (dsts >> kDwc3DstsLinkShift) & kDwc3DstsLinkMask;
+    if ((speed == kDwc3DstsSpeedSs || speed == kDwc3DstsSpeedSsp) && link <= 3u) return true;
+    return false;
+}
+static inline bool qcom_dwc3_host_tracker_observe_regs(struct QcomDwc3HostTracker *t,
+                                                       uint32_t dcfg, uint32_t dctl,
+                                                       uint32_t dsts, uint32_t dalepena) {
+    if (!__atomic_load_n(&t->device_role, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&t->powered_on, __ATOMIC_ACQUIRE)) return false;
+    const uint32_t gen = __atomic_load_n(&t->session_gen, __ATOMIC_ACQUIRE);
+    if (gen == 0u) return false;
+    if (qcom_dwc3_regs_disconnected(dcfg, dctl, dsts, dalepena)) {
+        if (__atomic_load_n(&t->latched_gen, __ATOMIC_ACQUIRE) == gen) {
+            qcom_dwc3_host_tracker_invalidate(t);
+        }
+        return false;
+    }
+    if (qcom_dwc3_regs_host_enumerated(dcfg, dctl, dsts, dalepena)) {
+        if (__atomic_load_n(&t->session_gen, __ATOMIC_ACQUIRE) == gen &&
+            __atomic_load_n(&t->device_role, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&t->powered_on, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&t->latched_gen, gen, __ATOMIC_RELEASE);
+            return __atomic_load_n(&t->session_gen, __ATOMIC_ACQUIRE) == gen;
+        }
+        return false;
+    }
+    return __atomic_load_n(&t->latched_gen, __ATOMIC_ACQUIRE) == gen;
+}
+static inline bool qcom_dwc3_host_tracker_attached(struct QcomDwc3HostTracker *t,
+                                                   const struct QcomUcsi *u,
+                                                   bool have_regs,
+                                                   uint32_t dcfg, uint32_t dctl,
+                                                   uint32_t dsts, uint32_t dalepena) {
+    qcom_dwc3_host_tracker_sync_ucsi(t, u);
+    if (!__atomic_load_n(&t->device_role, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&t->powered_on, __ATOMIC_ACQUIRE)) return false;
+    if (u && u->status_valid && u->state != kUcsiFailed) {
+        if (!u->connected || u->partner != kUcsiPartnerDfp) return false;
+    } else if (__atomic_load_n(&t->vbus_off, __ATOMIC_ACQUIRE)) {
+        return false;
+    }
+    if (have_regs) return qcom_dwc3_host_tracker_observe_regs(t, dcfg, dctl, dsts, dalepena);
+    const uint32_t gen = __atomic_load_n(&t->session_gen, __ATOMIC_ACQUIRE);
+    return gen != 0u && __atomic_load_n(&t->latched_gen, __ATOMIC_ACQUIRE) == gen;
+}
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+bool qcom_dwc3_usb_host_attached(void);
+#ifdef __cplusplus
+}
+#endif
 #endif
