@@ -1716,6 +1716,61 @@ extern "C" int qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse) 
     return ok ? 0 : -5;
 }
 extern "C" void qcom_dwc3_host_load(int result) {native_usb_stats[46] = (uint32_t)result << 16;}
+
+extern "C" int qcom_pmgr_vrm_vote(const char *name, uint32_t client_id, uint32_t mv, uint8_t mode, int enable, int allow_sleep_drop) __attribute__((weak_import));
+extern "C" void native_wifi_logf(int level, const char *fmt, ...) __attribute__((weak_import));
+
+static bool usbLd15Vote(bool enable) {
+    if (qcom_pmgr_vrm_vote) {
+        const int rc = qcom_pmgr_vrm_vote("ldob15", 3u /* SHENG_PMGR_CLIENT_USB */, 1800u, 7u, enable ? 1 : 0, 0);
+        if (native_wifi_logf) native_wifi_logf(6, "usb: ldob15 vote %d rc=%d", enable ? 1 : 0, rc);
+        return rc == 0;
+    }
+    uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
+    if (!db) return false;
+    Region dbw = {}, rsc = {};
+    bool ok = mapRegion(dbw, kCmdDb, kCmdDbSize) && mapRegion(rsc, kRsc, 0x10000);
+    if (ok) {
+        for (uint32_t i = 0; i < kCmdDbSize; i += 4) {const uint32_t w = dbw.va[i / 4]; memcpy(db + i, &w, 4);}
+        QcomRpmhResource res;
+        if (qcom_cmd_db_find(db, kCmdDbSize, "ldob15", &res)) ok = false;
+        if (ok) {
+            const QcomRscLayout layout = qcom_rsc_layout(rsc.va[0]);
+            AppsSmmuLock guard;
+            auto send = [&](uint32_t address, uint32_t value) {
+                QcomRpmhWrite writes[16];
+                const unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, &address, &value, 1, writes, 16);
+                for (unsigned i = 0; i < n; ++i) rsc.va[(0xd00 + writes[i].offset) / 4] = writes[i].value;
+                IOSleep(2);
+                const unsigned m = qcom_rpmh_finish(&layout, kOwnedTcs, writes, 16);
+                for (unsigned i = 0; i < m; ++i) rsc.va[(0xd00 + writes[i].offset) / 4] = writes[i].value;
+            };
+            if (enable) {
+                send(res.address + 8, 7);
+                send(res.address, 1800);
+            }
+            send(res.address + 4, enable ? 1u : 0u);
+        }
+    }
+    if (dbw.map) dbw.map->release();
+    if (rsc.map) rsc.map->release();
+    IOFreeData(db, kCmdDbSize);
+    return ok;
+}
+
+extern "C" void qcom_dwc3_repeater_suspend(void) {
+    if (!gGcc.va || !gPhy.va) return;
+    (void)usbLd15Vote(false);
+}
+
+extern "C" void qcom_dwc3_repeater_resume(void) {
+    if (!gGcc.va || !gPhy.va) return;
+    const bool rail = usbLd15Vote(true);
+    const bool host = gCoreRole == kRoleHost;
+    const bool rep = repeater(true, host);
+    resetAndInitEusb2Phy();
+    if (native_wifi_logf) native_wifi_logf(6, "usb: cold resume ld15=%d repeater=%d host=%d", rail ? 1 : 0, rep ? 1 : 0, host ? 1 : 0);
+}
 extern "C" bool qcom_dwc3_usb_host_attached(void) {
     const bool canReadRegs = gGlobals.va != nullptr &&
                              !__atomic_load_n(&gCoreTransitioning, __ATOMIC_ACQUIRE) &&
