@@ -93,22 +93,22 @@ bool waitBits(volatile uint32_t *reg, uint32_t mask, uint32_t value, unsigned ms
     return (*reg & mask) == value;
 }
 // The controller's bandwidth through the board's interconnect framework (UniXNU-fuxi FuxiIcc.h; node ids of qcom,kalama.h): the paths
-// usb-ddr, usb-ipa and ddr-usb of ssusb@a600000 with the BUS_VOTE_NOMINAL row of dwc3-msm-core.c bus_vote_values. False where the
-// board has no framework.
-bool voteBandwidth() {
+// usb-ddr, usb-ipa and ddr-usb of ssusb@a600000 with the rows of dwc3-msm-core.c bus_vote_values, BUS_VOTE_NOMINAL with something on
+// the cable and BUS_VOTE_MIN without, when the controller stays clocked. False where the board has no framework.
+bool voteBandwidth(bool connected) {
     static constexpr struct {char name[8]; uint16_t src, dst; uint32_t avg, peak;} kPaths[] = {
         {"usb-ddr", 52, 512, 1000000, 1250000}, {"usb-ipa", 52, 530, 0, 2400}, {"ddr-usb", 2, 550, 0, 40000}};
     static struct fuxi_icc_path *paths[sizeof kPaths / sizeof kPaths[0]];
     if (!&fuxi_icc_get || !&fuxi_icc_set_bw) return false;
     for (unsigned i = 0; i < sizeof kPaths / sizeof kPaths[0]; ++i) {
         if (!paths[i]) paths[i] = fuxi_icc_get(kPaths[i].name, kPaths[i].src, kPaths[i].dst, 0);
-        if (!paths[i] || fuxi_icc_set_bw(paths[i], kPaths[i].avg, kPaths[i].peak)) return false;
+        if (!paths[i] || fuxi_icc_set_bw(paths[i], connected ? kPaths[i].avg : 1, connected ? kPaths[i].peak : 1)) return false;
     }
     return true;
 }
 // Rails of the eUSB2 PHY, its repeater and the QMP PHY, the reference clock and the path to memory (dwc3-qcom usb-ddr).
 bool powerRails() {
-    const bool framework = voteBandwidth();    // before the lock: the framework's transfers take it
+    const bool framework = voteBandwidth(true);    // before the lock: the framework's transfers take it
     uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
     if (!db) return false;
     Region dbw = {}, rsc = {};
@@ -1610,6 +1610,7 @@ void enterHost() {
     else if (nub) {QcomDwc3Nub::route(nullptr); nub->terminate(kIOServiceSynchronous); nub->PMstop(); nub->release();}
 }
 void enterRole(int role) {
+    (void)voteBandwidth(role != kRoleNone);
     if (role == kRoleNone) {
         qcom_dwc3_host_tracker_set_role(&gUsbHostTracker, false);
         if (gRetimerReady && !__atomic_load_n(&gDpModeActive, __ATOMIC_ACQUIRE)) {
