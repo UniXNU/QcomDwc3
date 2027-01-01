@@ -9,9 +9,11 @@
 #include "QcomQmpUsb3.h"
 #include "GeniI2c.h"
 #include "QcomUcsi.h"
+#include "QcomDwc3XhciHelpers.h"
 #include "QcomRpmh.h"
 #include "AppsSmmuLock.h"
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <stdarg.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
@@ -597,28 +599,67 @@ bool smmuIdentity() {
 // host have a nub each and share the one line: it goes to the nub of the role the core is in.
 class QcomDwc3Nub;
 static QcomDwc3Nub *volatile gActiveNub;
+static QcomDwc3IrqGate gIrqRouteGate;
+static IOSimpleLock *gIrqMaskLock;
+static IOLock *gNubRegLock;
 static bool gLineAttached;
 static QcomDwc3HostTracker gUsbHostTracker = {1u, 0u, 0u, 0u, 0u, 0u};
 static void observeDeviceIrq(QcomDwc3Nub *nub);
 class QcomDwc3Nub : public IOService {
     OSDeclareDefaultStructors(QcomDwc3Nub)
-    IOInterruptAction action = nullptr;
-    OSObject *target = nullptr;
-    void *refcon = nullptr;
-    bool enabled = false;
+    QcomDwc3NubIrqSlot<IOInterruptAction, OSObject *, void *> irqSlot;
+    static void waitIrqDrain() {
+        __asm__ volatile("yield" ::: "memory");
+    }
     static void primary(void *) {
-        QcomDwc3Nub *self = gActiveNub;
+        QcomDwc3IrqGate::EnterGuard routeGuard(gIrqRouteGate);
         native_usb_stats[11] = native_usb_stats[11] + 1;
-        if (self && self->action) self->action(self->target, self->refcon, self, 0);
+        if (!routeGuard.entered) return;
+        QcomDwc3Nub *self = __atomic_load_n(&gActiveNub, __ATOMIC_ACQUIRE);
+        if (!self) return;
+        self->irqSlot.dispatchIfEnabled([&](IOInterruptAction fn, OSObject *tgt, void *rc) {
+            fn(tgt, rc, self, 0);
+        });
         observeDeviceIrq(self);
     }
-    void unmask() {if (gActiveNub == this) armcpu_spi_mask(kIrq, !enabled);}
+    static IOInterruptState lockMask() {
+        return gIrqMaskLock ? IOSimpleLockLockDisableInterrupt(gIrqMaskLock) : 0;
+    }
+    static void unlockMask(IOInterruptState state) {
+        if (gIrqMaskLock) IOSimpleLockUnlockEnableInterrupt(gIrqMaskLock, state);
+    }
+    static void syncActiveMaskLocked() {
+        QcomDwc3Nub *active = __atomic_load_n(&gActiveNub, __ATOMIC_ACQUIRE);
+        const bool shouldUnmask = active != nullptr &&
+                                  __atomic_load_n(&active->irqSlot.registered, __ATOMIC_ACQUIRE) &&
+                                  __atomic_load_n(&active->irqSlot.enabled, __ATOMIC_ACQUIRE);
+        armcpu_spi_mask(kIrq, !shouldUnmask);
+    }
+    bool setEnabledAtomic(bool en) {
+        IOInterruptState state = 0;
+        return irqSlot.setEnabledLockedMask(
+            en,
+            [&]() { state = lockMask(); },
+            [&]() { unlockMask(state); },
+            [&]() { return __atomic_load_n(&gActiveNub, __ATOMIC_ACQUIRE) == this; },
+            [](bool masked) { armcpu_spi_mask(kIrq, masked); });
+    }
 public:
     static void route(QcomDwc3Nub *nub) {
-        armcpu_spi_mask(kIrq, true);
-        gActiveNub = nub;
-        __asm__ volatile("dmb ish" ::: "memory");
-        if (nub) nub->unmask();
+        {
+            const IOInterruptState state = lockMask();
+            armcpu_spi_mask(kIrq, true);
+            __atomic_store_n(&gActiveNub, static_cast<QcomDwc3Nub *>(nullptr), __ATOMIC_RELEASE);
+            unlockMask(state);
+        }
+        gIrqRouteGate.close(waitIrqDrain);
+        if (nub) {
+            const IOInterruptState state = lockMask();
+            __atomic_store_n(&gActiveNub, nub, __ATOMIC_RELEASE);
+            gIrqRouteGate.open();
+            syncActiveMaskLocked();
+            unlockMask(state);
+        }
     }
     IOReturn getInterruptType(int source, int *type) override {
         if (source != 0 || !type) return kIOReturnNoInterrupt;
@@ -627,33 +668,43 @@ public:
     }
     IOReturn registerInterrupt(int source, OSObject *owner, IOInterruptAction handler, void *context) override {
         if (source != 0 || !handler) return kIOReturnNoInterrupt;
-        if (action) return kIOReturnNoResources;
-        target = owner; refcon = context; action = handler; enabled = false;
-        __asm__ volatile("dmb ish" ::: "memory");
-        if (!gLineAttached) {
-            if (armcpu_spi_attach(kIrq, false, primary, nullptr, nullptr, nullptr) != kIOReturnSuccess) {action = nullptr; return kIOReturnNoResources;}
-            gLineAttached = true;
-        }
-        unmask();
-        return kIOReturnSuccess;
+        IOInterruptState maskState = 0;
+        const bool ok = irqSlot.registerHandler(
+            owner, handler, context,
+            []() { if (gNubRegLock) IOLockLock(gNubRegLock); },
+            []() { if (gNubRegLock) IOLockUnlock(gNubRegLock); },
+            [&]() { maskState = lockMask(); },
+            [&]() { unlockMask(maskState); },
+            []() { syncActiveMaskLocked(); },
+            []() -> bool {
+                if (gLineAttached) return true;
+                if (armcpu_spi_attach(kIrq, false, primary, nullptr, nullptr, nullptr) != kIOReturnSuccess) {
+                    return false;
+                }
+                gLineAttached = true;
+                return true;
+            });
+        return ok ? kIOReturnSuccess : kIOReturnNoResources;
     }
     IOReturn unregisterInterrupt(int source) override {
         if (source != 0) return kIOReturnNoInterrupt;
-        enabled = false;
-        unmask();
-        action = nullptr; target = nullptr; refcon = nullptr;
+        IOInterruptState maskState = 0;
+        irqSlot.unregisterHandler(
+            []() { if (gNubRegLock) IOLockLock(gNubRegLock); },
+            []() { if (gNubRegLock) IOLockUnlock(gNubRegLock); },
+            [&]() { maskState = lockMask(); },
+            [&]() { unlockMask(maskState); },
+            []() { syncActiveMaskLocked(); },
+            waitIrqDrain);
         return kIOReturnSuccess;
     }
     IOReturn enableInterrupt(int source) override {
         if (source != 0) return kIOReturnNoInterrupt;
-        enabled = true;
-        unmask();
-        return kIOReturnSuccess;
+        return setEnabledAtomic(true) ? kIOReturnSuccess : kIOReturnNotReady;
     }
     IOReturn disableInterrupt(int source) override {
         if (source != 0) return kIOReturnNoInterrupt;
-        enabled = false;
-        unmask();
+        (void)setEnabledAtomic(false);
         return kIOReturnSuccess;
     }
 };
@@ -735,11 +786,34 @@ OSDefineMetaClassAndStructors(QcomDwc3Xdci, AppleUSBXDCI)
 Region gGlobals, gXhciRegs;
 volatile bool gHostRoleActive;
 volatile uint32_t gCoreTransitioning;
+static constexpr uint32_t kDiagTransitioning = QcomDwc3DiagGate::kTransitioning;
+static constexpr uint32_t kDiagHostClosed = QcomDwc3DiagGate::kHostClosed;
+static QcomDwc3DiagGate gDiagGate;
+IOLock *gDiagSnapLock;
+IOLock *gHostStateLock;
+IOSimpleLock *gPortLogLock;
+class QcomDwc3Xhci;
+QcomDwc3Xhci *gHost;
+static uint32_t gHostSessionGen;
+static volatile uint32_t gHostStoppedGen;
+static void revokePublishedHost(QcomDwc3Xhci *expected);
+static void notifyHostStoppedUnexpectedly(uint32_t stoppedGen);
+struct DiagReaderGuard {
+    QcomDwc3DiagGate::ReaderGuard inner;
+    bool coreReadable;
+    bool hostReadable;
+    DiagReaderGuard()
+        : inner(gDiagGate), coreReadable(inner.coreReadable), hostReadable(inner.hostReadable) {}
+};
+static void closeDiag(uint32_t flags) {
+    gDiagGate.close(flags, []() { IOSleep(1); });
+}
 struct XhciDiagStats {
-    volatile uint32_t secAttached, secPolls, secProgress, secSkip, secFastPolls, secDrains;
+    volatile uint32_t secAttached, secPolls, secProgress, normProgress, secSkip, secFastPolls, secDrains;
+    volatile uint32_t isoFilterCalls, isoFilterUnavail, isoActionCalls, isoProgress, isoDrains;
     volatile uint32_t normIman, isoIman;
     volatile uint64_t normBefore, normAfter, isoBefore, isoAfter;
-    volatile uint32_t dbCmd, dbEp0, dbLastSlot, dbLastTarget;
+    volatile uint32_t dbCmd, dbEp0, dbNonEp0, dbLastSlot, dbLastTarget;
     volatile uint32_t dbLastRc;
 } gXhciDiag;
 // The interrupter code below is built only when the class layout names those methods; without it these stay unused.
@@ -748,7 +822,7 @@ static inline uint64_t readReg64LoHi(const volatile uint32_t *at) {
     const uint64_t low = at[0];
     return low | (static_cast<uint64_t>(at[1]) << 32);
 }
-static inline bool readDmaWords(uint64_t pa, uint32_t out[4]) {
+[[maybe_unused]] static inline bool readDmaWords(uint64_t pa, uint32_t out[4]) {
     if (!pa || (pa & 3u) || ((pa & 0xfffu) > 4096u - 16u)) return false;
     if (!pmap_valid_address(pa)) return false;
     const vm_offset_t kv = phystokv(pa);
@@ -776,6 +850,18 @@ struct PortWriteEntry {
 static PortWriteEntry gPortWriteLog[6];
 static uint32_t gLastIr1Event[4];
 static uint32_t gLastIr1Idx;
+struct XhciDmaSnap {
+    uint8_t haveEp0, haveEv0, haveEv2;
+    uint32_t ep0[4];
+    uint32_t ev0Idx, ev0[4];
+    uint32_t ev2Idx, ev2[4];
+    uint32_t cmdCount;
+    uint32_t cmdIdx[4];
+    uint32_t cmdEv[4][4];
+    uint8_t cmdHaveTrb[4];
+    uint32_t cmdTrb[4][4];
+};
+static XhciDmaSnap gLastDmaSnap;
 struct XhciFailSnap {
     uint32_t count, idx, p1, p2;
     uint32_t ev[4], trb[4], trb1[4], trb2[4], slot[4], ep0[4];
@@ -784,6 +870,26 @@ struct XhciFailSnap {
 static XhciFailSnap gFirstFail, gLastFail, gPreFail, gStuckEp0;
 [[maybe_unused]] static uint32_t gFailCount, gPreFailCount;
 [[maybe_unused]] static uint32_t gLastEp0Db, gLastEp0Prog, gStuckPolls;
+[[maybe_unused]] static uint32_t gSessionDbEp0Base, gSessionNormProgBase;
+static void resetDiagSnapshots() {
+    if (!gDiagSnapLock) return;
+    IOLockLock(gDiagSnapLock);
+    gLastIr1Idx = 0u;
+    memset(gLastIr1Event, 0, sizeof gLastIr1Event);
+    memset(&gLastDmaSnap, 0, sizeof gLastDmaSnap);
+    memset(&gFirstFail, 0, sizeof gFirstFail);
+    memset(&gLastFail, 0, sizeof gLastFail);
+    memset(&gPreFail, 0, sizeof gPreFail);
+    memset(&gStuckEp0, 0, sizeof gStuckEp0);
+    gFailCount = 0u;
+    gPreFailCount = 0u;
+    gLastEp0Db = 0u;
+    gLastEp0Prog = 0u;
+    gStuckPolls = 0u;
+    gSessionDbEp0Base = __atomic_load_n(&gXhciDiag.dbEp0, __ATOMIC_RELAXED);
+    gSessionNormProgBase = __atomic_load_n(&gXhciDiag.normProgress, __ATOMIC_RELAXED);
+    IOLockUnlock(gDiagSnapLock);
+}
 [[maybe_unused]] static uint64_t readSlotDevCtx(uint64_t dcbaaBase, uint32_t slot) {
     if (!dcbaaBase || !slot || slot > 63u) return 0;
     const uint64_t entryPa = dcbaaBase + 8ull * slot;
@@ -792,23 +898,18 @@ static XhciFailSnap gFirstFail, gLastFail, gPreFail, gStuckEp0;
     const unsigned base = (entryPa & 8ull) ? 2u : 0u;
     return static_cast<uint64_t>(pair[base]) | (static_cast<uint64_t>(pair[base + 1u]) << 32);
 }
-[[maybe_unused]] static void readTrbChain3(uint64_t pa, XhciFailSnap &snap) {
-    const uint64_t aligned = pa & ~15ull;
-    if (readDmaWords(aligned, snap.trb)) snap.haveTrb = 1u;
-    if (readDmaWords(aligned + 16ull, snap.trb1)) snap.haveTrb1 = 1u;
-    if (readDmaWords(aligned + 32ull, snap.trb2)) snap.haveTrb2 = 1u;
-}
-static bool readRingLastEvent(const volatile uint32_t *ir, uint32_t &outIdx, uint32_t outEv[4]) {
-    if (!ir || (ir[2] & 0xffffu) < 1u) return false;
+[[maybe_unused]] static bool readRingLastEvent(const volatile uint32_t *ir, uint32_t &outIdx, uint32_t outEv[4]) {
+    if (!ir) return false;
+    const uint32_t erstsz = ir[2] & 0xffffu;
+    if (erstsz != 1u) return false;
     const uint64_t erst = readReg64LoHi(ir + 4) & ~63ull;
     uint32_t seg[4];
     if (!readDmaWords(erst, seg)) return false;
     const uint64_t base = static_cast<uint64_t>(seg[0]) | (static_cast<uint64_t>(seg[1]) << 32);
     const uint32_t len = seg[2] & 0xffffu;
     const uint64_t erdp = readReg64LoHi(ir + 6) & ~15ull;
-    if (!base || len < 16u || len > 4096u || erdp < base || erdp - base >= 16ull * len) return false;
-    uint32_t idx = static_cast<uint32_t>((erdp - base) / 16u);
-    idx = idx ? (idx - 1u) : (len - 1u);
+    if (!qcom_dwc3_ring_validate_single_seg(erstsz, base, len, erdp)) return false;
+    const uint32_t idx = qcom_dwc3_ring_last_event_index(base, len, erdp);
     if (!readDmaWords(base + 16ull * idx, outEv)) return false;
     outIdx = idx;
     return true;
@@ -817,29 +918,69 @@ static bool readRingLastEvent(const volatile uint32_t *ir, uint32_t &outIdx, uin
 // Host mode: Apple's xHCI driver as it is on a PCI controller, with what Linux's dwc3 host glue requires of the core.
 class QcomDwc3Xhci : public AppleUSBXHCI {
     OSDeclareDefaultStructors(QcomDwc3Xhci)
+public:
+    volatile bool hostStopping = false;
+    uint32_t sessionGen = 0u;
+    QcomDwc3IrqGate pmGate;
+private:
 #if defined(QCOM_DWC3_HAS_XHCI_INTR_HOOKS)
     IOTimerEventSource *secondaryTimer = nullptr;
     IOFilterInterruptEventSource *secondaryIsoSource = nullptr;
     uint64_t lastActivityAbs = 0;
     uint64_t idleWindowAbs = 0;
+    uint64_t lastDmaSnapAbs = 0;
+    uint64_t dmaSnapIntervalAbs = 0;
 
-    static bool secondaryIsoFilter(OSObject *owner, IOFilterInterruptEventSource *) {
+    static QcomDwc3IsoFilterStatus invokeIsoFilterChecked(QcomDwc3Xhci *host,
+                                                          IOFilterInterruptEventSource *source) {
+        if (!host || !source || host->isInactive() ||
+            __atomic_load_n(&host->hostStopping, __ATOMIC_ACQUIRE) ||
+            !__atomic_load_n(&gHostRoleActive, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&gCoreTransitioning, __ATOMIC_ACQUIRE) ||
+            !gXhciRegs.va || host->getPowerState() != 3) {
+            return QcomDwc3IsoFilterStatus::kSkipped;
+        }
+#if defined(QCOM_DWC3_HAS_XHCI_ISO_FILTER)
+        __atomic_fetch_add(&gXhciDiag.isoFilterCalls, 1u, __ATOMIC_RELAXED);
+        const bool unavailable = host->AppleUSBXHCI::isochronousFilterInterrupt(source);
+        if (unavailable) {
+            __atomic_fetch_add(&gXhciDiag.isoFilterUnavail, 1u, __ATOMIC_RELAXED);
+            return QcomDwc3IsoFilterStatus::kUnavailable;
+        }
+        return QcomDwc3IsoFilterStatus::kActive;
+#else
+        return QcomDwc3IsoFilterStatus::kSkipped;
+#endif
+    }
+
+    static bool secondaryIsoFilter(OSObject *owner, IOFilterInterruptEventSource *source) {
         auto *host = static_cast<QcomDwc3Xhci *>(owner);
-        if (!host || host->isInactive() || !gHostRoleActive || !gXhciRegs.va || host->getPowerState() != 3) return false;
-        return false;
+        return invokeIsoFilterChecked(host, source) == QcomDwc3IsoFilterStatus::kUnavailable;
+    }
+
+    static bool invokeIsoActionChecked(QcomDwc3Xhci *host, IOInterruptEventSource *source, int count) {
+        if (!host || !source || host->isInactive() ||
+            __atomic_load_n(&host->hostStopping, __ATOMIC_ACQUIRE) ||
+            !__atomic_load_n(&gHostRoleActive, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&gCoreTransitioning, __ATOMIC_ACQUIRE) ||
+            !gXhciRegs.va || host->getPowerState() != 3)
+            return false;
+        __atomic_fetch_add(&gXhciDiag.isoActionCalls, 1u, __ATOMIC_RELAXED);
+        host->AppleUSBXHCI::isochronousInterrupt(source, count);
+        return true;
     }
 
     static void secondaryIsoAction(OSObject *owner, IOInterruptEventSource *source, int count) {
-        auto *host = static_cast<QcomDwc3Xhci *>(owner);
-        if (!host || host->isInactive() || !gHostRoleActive || !gXhciRegs.va || host->getPowerState() != 3) return;
-        host->AppleUSBXHCI::isochronousInterrupt(source, count);
+        (void)invokeIsoActionChecked(static_cast<QcomDwc3Xhci *>(owner), source, count);
     }
 
     static void secondaryTimerAction(OSObject *owner, IOTimerEventSource *timer) {
         auto *host = static_cast<QcomDwc3Xhci *>(owner);
         if (!host || host->isInactive() || !__atomic_load_n(&gXhciDiag.secAttached, __ATOMIC_ACQUIRE)) return;
         bool progress = false;
-        if (gXhciRegs.va && gHostRoleActive && host->getPowerState() == 3) progress = host->serviceSecondaryInterrupts();
+        if (gXhciRegs.va && __atomic_load_n(&gHostRoleActive, __ATOMIC_ACQUIRE) && host->getPowerState() == 3) {
+            progress = host->serviceSecondaryInterrupts();
+        }
         if (!host->isInactive() && __atomic_load_n(&gXhciDiag.secAttached, __ATOMIC_ACQUIRE) && timer) {
             const uint64_t now = mach_absolute_time();
             if (progress) host->lastActivityAbs = now;
@@ -857,7 +998,8 @@ class QcomDwc3Xhci : public AppleUSBXHCI {
 
     bool serviceSecondaryInterrupts() {
         const auto *regs = gXhciRegs.va;
-        if (!regs || !gHostRoleActive || __atomic_load_n(&gCoreTransitioning, __ATOMIC_ACQUIRE)) {
+        if (!regs || !__atomic_load_n(&gHostRoleActive, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&gCoreTransitioning, __ATOMIC_ACQUIRE)) {
             __atomic_fetch_add(&gXhciDiag.secSkip, 1u, __ATOMIC_RELAXED);
             return false;
         }
@@ -871,34 +1013,73 @@ class QcomDwc3Xhci : public AppleUSBXHCI {
         const bool isoReady = count > 2 && (iso[2] & 0xffffu) != 0;
         const uint64_t normalBefore = normalReady ? readReg64LoHi(normal + 6) : 0;
         const uint64_t isoBefore = isoReady ? readReg64LoHi(iso + 6) : 0;
-        gXhciDiag.normIman = normalReady ? normal[0] : 0;
-        gXhciDiag.isoIman = isoReady ? iso[0] : 0;
-        gXhciDiag.normBefore = normalBefore;
-        gXhciDiag.isoBefore = isoBefore;
-        // Pre-ioInterrupt peek on ir1 to capture SETUP/DATA/STATUS TRBs and Cycle bits before AppleUSBXHCI retires them.
+        __atomic_store_n(&gXhciDiag.normIman, normalReady ? normal[0] : 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&gXhciDiag.isoIman, isoReady ? iso[0] : 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&gXhciDiag.normBefore, normalBefore, __ATOMIC_RELAXED);
+        __atomic_store_n(&gXhciDiag.isoBefore, isoBefore, __ATOMIC_RELAXED);
+        // SM8550 routes a single SPI (kIrq) to Interrupter 0. Service the normal (1) and isochronous (2) rings on the xHCI work loop.
         const uint32_t capLen = regs[0] & 0xffu;
         const uint32_t hcc1 = regs[0x10 / 4];
         const uint32_t maxSlots = regs[1] & 0xffu;
         const volatile uint32_t *op = (capLen >= 0x20u && capLen <= 0x100u && !(capLen & 3u)) ? (regs + capLen / 4) : nullptr;
-        if (normalReady && (normal[2] & 0xffffu) >= 1u) {
+        auto regsStillActive = [&]() -> bool {
+            return !isInactive() &&
+                   !__atomic_load_n(&hostStopping, __ATOMIC_ACQUIRE) &&
+                   __atomic_load_n(&gHostRoleActive, __ATOMIC_ACQUIRE) &&
+                   !__atomic_load_n(&gCoreTransitioning, __ATOMIC_ACQUIRE) &&
+                   gXhciRegs.va == regs && getPowerState() == 3;
+        };
+        bool anyIsoMoved = false;
+        bool anyIsoWork = false;
+        bool anyNormMoved = false;
+        QcomDwc3IsoDrainResult isoRes = {false, false, true, false, false, 0u, isoBefore};
+        if (isoReady && secondaryIsoSource) {
+#if defined(QCOM_DWC3_HAS_XHCI_ISO_FILTER)
+            isoRes = qcom_dwc3_drain_iso_ring(
+                isoBefore,
+                [&]() { return invokeIsoFilterChecked(this, secondaryIsoSource); },
+                [&](int count) { return invokeIsoActionChecked(this, secondaryIsoSource, count); },
+                [&]() { return readReg64LoHi(iso + 6); },
+                [&]() { return (iso[0] & 1u) != 0u; },
+                regsStillActive);
+            anyIsoMoved = isoRes.anyMoved;
+            anyIsoWork = isoRes.anyWork;
+            if (isoRes.passes) __atomic_fetch_add(&gXhciDiag.isoDrains, isoRes.passes, __ATOMIC_RELAXED);
+            if (!qcom_dwc3_service_secondary_should_continue(isoRes)) return false;
+#else
+            if (!qcom_dwc3_service_iso_compat_fallback(
+                    regsStillActive,
+                    [&](int count) { return invokeIsoActionChecked(this, secondaryIsoSource, count); })) {
+                return false;
+            }
+#endif
+        }
+        const bool regsActive = regsStillActive();
+        if (!regsActive) return false;
+        const bool allowDmaDiag = qcom_dwc3_allow_dma_diag(regsActive, isoRes);
+        // Pre-ioInterrupt peek on ir1 (only when AppleUSBXHCI confirmed _controllerState == 1)
+        // to capture the Event TRB and active Slot/EP0 context before AppleUSBXHCI retires the event.
+        const uint32_t normErstsz = (allowDmaDiag && normalReady) ? (normal[2] & 0xffffu) : 0u;
+        if (normErstsz == 1u) {
             const uint64_t erst = readReg64LoHi(normal + 4) & ~63ull;
             uint32_t seg[4];
             if (readDmaWords(erst, seg)) {
                 const uint64_t base = static_cast<uint64_t>(seg[0]) | (static_cast<uint64_t>(seg[1]) << 32);
                 const uint32_t len = seg[2] & 0xffffu;
                 const uint64_t erdp = normalBefore & ~15ull;
-                if (base && len >= 16u && len <= 4096u && erdp >= base && erdp - base < 16ull * len) {
+                if (qcom_dwc3_ring_validate_single_seg(normErstsz, base, len, erdp)) {
                     const uint32_t curIdx = static_cast<uint32_t>((erdp - base) / 16u);
                     uint32_t pev[4];
                     if (readDmaWords(erdp, pev)) {
                         const uint32_t evType = (pev[3] >> 10) & 63u;
                         const uint32_t cc = pev[2] >> 24;
-                        if (evType == 32u && cc != 1u && cc != 13u && cc != 21u && !gPreFail.count) {
+                        if (evType == 32u && cc != 1u && cc != 13u && cc != 21u && !gPreFailCount) {
                             XhciFailSnap snap = {};
                             snap.idx = curIdx;
                             memcpy(snap.ev, pev, 16);
-                            const uint64_t trbPa = static_cast<uint64_t>(pev[0]) | (static_cast<uint64_t>(pev[1]) << 32);
-                            readTrbChain3(trbPa, snap);
+                            // Do not dereference pev[0..1]: Transfer Events with ED=1 carry software
+                            // data rather than a TRB address, and transfer ring ownership cannot be
+                            // proven from event pointers alone.
                             if (op) {
                                 snap.p1 = op[0x400 / 4];
                                 snap.p2 = op[0x410 / 4];
@@ -913,68 +1094,139 @@ class QcomDwc3Xhci : public AppleUSBXHCI {
                                     }
                                 }
                             }
-                            snap.count = ++gPreFailCount;
-                            gPreFail = snap;
+                            if (gDiagSnapLock) {
+                                IOLockLock(gDiagSnapLock);
+                                snap.count = ++gPreFailCount;
+                                gPreFail = snap;
+                                IOLockUnlock(gDiagSnapLock);
+                            }
                         }
                     }
                 }
             }
         }
-        // SM8550 routes a single SPI (kIrq) to Interrupter 0. Service the normal (1) and isochronous (2) rings on the xHCI work loop.
-        if (isoReady && secondaryIsoSource) {
-            secondaryIsoFilter(this, secondaryIsoSource);
-            secondaryIsoAction(this, secondaryIsoSource, 0);
-        }
         if (normalReady) {
+            if (!regsStillActive()) return false;
             uint64_t passBefore = normalBefore;
             for (uint32_t pass = 0; pass < 16u; ++pass) {
                 AppleUSBXHCI::ioInterrupt(nullptr, 0);
+                if (!regsStillActive()) return false;
                 const uint64_t passAfter = readReg64LoHi(normal + 6);
-                if (!((passBefore ^ passAfter) & ~15ull) && !(normal[0] & 1u)) break;
+                const bool passMoved = ((passBefore ^ passAfter) & ~15ull) != 0ull;
+                if (passMoved) anyNormMoved = true;
+                if (!passMoved && !(normal[0] & 1u)) break;
                 __atomic_fetch_add(&gXhciDiag.secDrains, 1u, __ATOMIC_RELAXED);
                 passBefore = passAfter;
             }
         }
-        const uint64_t normalAfter = normalReady ? readReg64LoHi(normal + 6) : 0;
-        const uint64_t isoAfter = isoReady ? readReg64LoHi(iso + 6) : 0;
-        gXhciDiag.normAfter = normalAfter;
-        gXhciDiag.isoAfter = isoAfter;
-        if (((normalBefore ^ normalAfter) & ~15ull) || ((isoBefore ^ isoAfter) & ~15ull)) {
+        if (!regsStillActive()) return false;
+        const uint64_t normalAfter = normalReady ? readReg64LoHi(normal + 6) : normalBefore;
+        const uint64_t isoAfter = isoReady ? readReg64LoHi(iso + 6) : isoBefore;
+        __atomic_store_n(&gXhciDiag.normAfter, normalAfter, __ATOMIC_RELAXED);
+        __atomic_store_n(&gXhciDiag.isoAfter, isoAfter, __ATOMIC_RELAXED);
+        const bool normDelta = anyNormMoved || (((normalBefore ^ normalAfter) & ~15ull) != 0ull);
+        const bool isoDelta = anyIsoMoved || anyIsoWork || (((isoBefore ^ isoAfter) & ~15ull) != 0ull);
+        if (normDelta) {
+            __atomic_fetch_add(&gXhciDiag.normProgress, 1u, __ATOMIC_RELAXED);
+        }
+        if (isoDelta) {
+            __atomic_fetch_add(&gXhciDiag.isoProgress, 1u, __ATOMIC_RELAXED);
+        }
+        if (normDelta || isoDelta) {
             __atomic_fetch_add(&gXhciDiag.secProgress, 1u, __ATOMIC_RELAXED);
-            if (((normalBefore ^ normalAfter) & ~15ull) && (normal[2] & 0xffffu) >= 1u) {
+            // Publish active DMA snapshots exclusively from the controller workloop when
+            // AppleUSBXHCI confirmed availability, throttled on IR2-only audio streams to avoid
+            // adding latency to the 100 us fast-poll path.
+            const uint64_t snapNow = mach_absolute_time();
+            if (allowDmaDiag && (normDelta || !lastDmaSnapAbs || (snapNow - lastDmaSnapAbs) >= dmaSnapIntervalAbs)) {
+                lastDmaSnapAbs = snapNow;
+                XhciDmaSnap dmaSnap = {};
+                if (op) {
+                    const uint64_t dcbaaBase = readReg64LoHi(op + 0x30 / 4) & ~63ull;
+                    uint32_t ptrWords[4];
+                    if (dcbaaBase && readDmaWords(dcbaaBase + 8u, ptrWords)) {
+                        const uint64_t devCtx = static_cast<uint64_t>(ptrWords[0]) | (static_cast<uint64_t>(ptrWords[1]) << 32);
+                        const uint32_t stride = (hcc1 & (1u << 2)) ? 64u : 32u;
+                        if (devCtx && !(devCtx & 63u) && readDmaWords(devCtx + stride, dmaSnap.ep0)) {
+                            dmaSnap.haveEp0 = 1u;
+                        }
+                    }
+                }
+                const volatile uint32_t *ir0 = regs + (runtimeOffset + 0x20u) / 4;
+                if (readRingLastEvent(ir0, dmaSnap.ev0Idx, dmaSnap.ev0)) {
+                    dmaSnap.haveEv0 = 1u;
+                }
+                if (isoReady && readRingLastEvent(iso, dmaSnap.ev2Idx, dmaSnap.ev2)) {
+                    dmaSnap.haveEv2 = 1u;
+                }
+                const uint32_t ir0Erstsz = ir0[2] & 0xffffu;
+                if (ir0Erstsz == 1u) {
+                    uint32_t seg[4];
+                    if (readDmaWords(readReg64LoHi(ir0 + 4) & ~63ull, seg)) {
+                        const uint64_t base = static_cast<uint64_t>(seg[0]) | (static_cast<uint64_t>(seg[1]) << 32);
+                        const uint32_t len = seg[2] & 0xffffu;
+                        const uint64_t erdp = readReg64LoHi(ir0 + 6) & ~15ull;
+                        if (qcom_dwc3_ring_validate_single_seg(ir0Erstsz, base, len, erdp)) {
+                            const uint32_t endIdx = static_cast<uint32_t>((erdp - base) / 16u);
+                            uint32_t foundIdx[4] = {};
+                            uint32_t foundEv[4][4] = {};
+                            uint32_t foundCount = 0u;
+                            const uint32_t scanMax = len < 64u ? len : 64u;
+                            for (uint32_t step = 1u; step <= scanMax && foundCount < 4u; ++step) {
+                                const uint32_t idx = (endIdx + len - step) % len;
+                                uint32_t ev[4];
+                                if (!readDmaWords(base + 16ull * idx, ev)) continue;
+                                const uint32_t t = (ev[3] >> 10) & 63u;
+                                if (t == 0u || t == 39u) continue;
+                                foundIdx[foundCount] = idx;
+                                memcpy(foundEv[foundCount], ev, 16);
+                                ++foundCount;
+                            }
+                            dmaSnap.cmdCount = foundCount;
+                            for (uint32_t k = 0u; k < foundCount; ++k) {
+                                const uint32_t rev = foundCount - 1u - k;
+                                dmaSnap.cmdIdx[k] = foundIdx[rev];
+                                memcpy(dmaSnap.cmdEv[k], foundEv[rev], 16);
+                                // Record only the Event TRB from the validated active IR0 ring; do not
+                                // dereference historical Command TRB pointers whose backing memory may
+                                // already have been recycled.
+                            }
+                        }
+                    }
+                }
+                if (gDiagSnapLock) {
+                    IOLockLock(gDiagSnapLock);
+                    gLastDmaSnap = dmaSnap;
+                    IOLockUnlock(gDiagSnapLock);
+                }
+            }
+            const uint32_t postNormErstsz = (allowDmaDiag && normDelta) ? (normal[2] & 0xffffu) : 0u;
+            if (postNormErstsz == 1u) {
                 const uint64_t erst = readReg64LoHi(normal + 4) & ~63ull;
                 uint32_t seg[4];
                 if (readDmaWords(erst, seg)) {
                     const uint64_t base = static_cast<uint64_t>(seg[0]) | (static_cast<uint64_t>(seg[1]) << 32);
                     const uint32_t len = seg[2] & 0xffffu;
                     const uint64_t erdp = normalAfter & ~15ull;
-                    if (base && len >= 16u && len <= 4096u && erdp >= base && erdp - base < 16ull * len) {
-                        const uint32_t endIdx = static_cast<uint32_t>((erdp - base) / 16u);
-                        const uint64_t prev = normalBefore & ~15ull;
-                        uint32_t steps = 1u;
-                        uint32_t startIdx = endIdx ? (endIdx - 1u) : (len - 1u);
-                        if (prev >= base && prev - base < 16ull * len) {
-                            const uint32_t prevIdx = static_cast<uint32_t>((prev - base) / 16u);
-                            const uint32_t delta = (endIdx + len - prevIdx) % len;
-                            if (delta > 0u) {
-                                steps = delta > 16u ? 16u : delta;
-                                startIdx = (endIdx + len - steps) % len;
-                            }
-                        }
+                    if (qcom_dwc3_ring_validate_single_seg(postNormErstsz, base, len, erdp)) {
+                        uint32_t startIdx = 0u, steps = 0u;
+                        qcom_dwc3_ir1_scan_window(base, len, normalBefore & ~15ull, erdp, startIdx, steps);
                         for (uint32_t s = 0; s < steps; ++s) {
                             const uint32_t idx = (startIdx + s) % len;
                             uint32_t ev[4];
                             if (!readDmaWords(base + 16ull * idx, ev)) continue;
-                            gLastIr1Idx = idx;
-                            memcpy(gLastIr1Event, ev, 16);
+                            if (gDiagSnapLock) {
+                                IOLockLock(gDiagSnapLock);
+                                gLastIr1Idx = idx;
+                                memcpy(gLastIr1Event, ev, 16);
+                                IOLockUnlock(gDiagSnapLock);
+                            }
                             const uint32_t evType = (ev[3] >> 10) & 63u;
                             const uint32_t cc = ev[2] >> 24;
                             if (evType == 32u && cc != 1u && cc != 13u && cc != 21u) {
                                 XhciFailSnap snap = {};
                                 snap.idx = idx;
                                 memcpy(snap.ev, ev, 16);
-                                const uint64_t trbPa = static_cast<uint64_t>(ev[0]) | (static_cast<uint64_t>(ev[1]) << 32);
-                                readTrbChain3(trbPa, snap);
                                 if (op) {
                                     snap.p1 = op[0x400 / 4];
                                     snap.p2 = op[0x410 / 4];
@@ -989,51 +1241,93 @@ class QcomDwc3Xhci : public AppleUSBXHCI {
                                         }
                                     }
                                 }
-                                snap.count = ++gFailCount;
-                                gLastFail = snap;
-                                if (!gFirstFail.count) gFirstFail = snap;
+                                if (gDiagSnapLock) {
+                                    IOLockLock(gDiagSnapLock);
+                                    snap.count = ++gFailCount;
+                                    gLastFail = snap;
+                                    if (!gFirstFail.count) gFirstFail = snap;
+                                    IOLockUnlock(gDiagSnapLock);
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        // Stuck-EP0 snapshot (captures live USB 2.0 SETUP/DATA/STATUS TRBs when ir1 never advances).
-        const uint32_t curDbEp0 = gXhciDiag.dbEp0;
-        const uint32_t curProg = gXhciDiag.secProgress;
-        if (curDbEp0 && (curDbEp0 != gLastEp0Db || curProg != gLastEp0Prog)) {
-            gLastEp0Db = curDbEp0;
-            gLastEp0Prog = curProg;
-            gStuckPolls = 0u;
-        } else if (curDbEp0 && curProg == gLastEp0Prog && gStuckPolls < 60u) {
-            if (++gStuckPolls == 50u && op) {
-                XhciFailSnap snap = {};
-                snap.p1 = op[0x400 / 4];
-                snap.p2 = op[0x410 / 4];
-                const uint64_t dcbaaBase = readReg64LoHi(op + 0x30 / 4) & ~63ull;
-                const uint64_t devCtx = readSlotDevCtx(dcbaaBase, 1u);
-                const uint32_t stride = (hcc1 & (1u << 2)) ? 64u : 32u;
-                if (devCtx && !(devCtx & 63u)) {
-                    if (readDmaWords(devCtx, snap.slot)) snap.haveSlot = 1u;
-                    if (readDmaWords(devCtx + stride, snap.ep0)) {
-                        snap.haveEp0 = 1u;
-                        const uint64_t deq = (static_cast<uint64_t>(snap.ep0[2]) & ~15ull) | (static_cast<uint64_t>(snap.ep0[3]) << 32);
-                        readTrbChain3(deq, snap);
+        // Stuck-EP0 snapshot (captures live Slot/EP0 context when ir1 never advances in this session).
+        if (allowDmaDiag) {
+            const uint32_t curDbEp0 = __atomic_load_n(&gXhciDiag.dbEp0, __ATOMIC_RELAXED) - gSessionDbEp0Base;
+            const uint32_t curProg = __atomic_load_n(&gXhciDiag.normProgress, __ATOMIC_RELAXED) - gSessionNormProgBase;
+            if (curDbEp0 && (curDbEp0 != gLastEp0Db || curProg != gLastEp0Prog)) {
+                gLastEp0Db = curDbEp0;
+                gLastEp0Prog = curProg;
+                gStuckPolls = 0u;
+            } else if (curDbEp0 && curProg == gLastEp0Prog && gStuckPolls < 60u) {
+                if (++gStuckPolls == 50u && op) {
+                    XhciFailSnap snap = {};
+                    snap.p1 = op[0x400 / 4];
+                    snap.p2 = op[0x410 / 4];
+                    const uint64_t dcbaaBase = readReg64LoHi(op + 0x30 / 4) & ~63ull;
+                    const uint64_t devCtx = readSlotDevCtx(dcbaaBase, 1u);
+                    const uint32_t stride = (hcc1 & (1u << 2)) ? 64u : 32u;
+                    if (devCtx && !(devCtx & 63u)) {
+                        if (readDmaWords(devCtx, snap.slot)) snap.haveSlot = 1u;
+                        if (readDmaWords(devCtx + stride, snap.ep0)) snap.haveEp0 = 1u;
+                    }
+                    snap.count = curDbEp0;
+                    snap.idx = curProg;
+                    if (gDiagSnapLock) {
+                        IOLockLock(gDiagSnapLock);
+                        gStuckEp0 = snap;
+                        IOLockUnlock(gDiagSnapLock);
                     }
                 }
-                snap.count = curDbEp0;
-                snap.idx = curProg;
-                gStuckEp0 = snap;
             }
         }
-        return (((normalBefore ^ normalAfter) & ~15ull) != 0ull) || (((isoBefore ^ isoAfter) & ~15ull) != 0ull);
+        return normDelta || isoDelta;
     }
 #endif
 public:
+    void stop(IOService *provider) override {
+        QcomDwc3Xhci *oldPublished = nullptr;
+        uint32_t stoppedGen = 0u;
+        if (gHostStateLock) IOLockLock(gHostStateLock);
+        __atomic_store_n(&hostStopping, true, __ATOMIC_RELEASE);
+        if (gHost == this) {
+            oldPublished = gHost;
+            stoppedGen = sessionGen;
+            gHost = nullptr;
+        }
+        if (gHostStateLock) IOLockUnlock(gHostStateLock);
+        pmGate.close([]() { IOSleep(1); });
+#if defined(QCOM_DWC3_HAS_XHCI_INTR_HOOKS)
+        __atomic_store_n(&gXhciDiag.secAttached, 0u, __ATOMIC_RELEASE);
+        if (secondaryTimer) {
+            secondaryTimer->disable();
+            secondaryTimer->cancelTimeout();
+            if (IOWorkLoop *loop = secondaryTimer->getWorkLoop()) loop->removeEventSource(secondaryTimer);
+            OSSafeReleaseNULL(secondaryTimer);
+        }
+        if (secondaryIsoSource) {
+            secondaryIsoSource->disable();
+            if (IOWorkLoop *loop = secondaryIsoSource->getWorkLoop()) loop->removeEventSource(secondaryIsoSource);
+            OSSafeReleaseNULL(secondaryIsoSource);
+        }
+#endif
+        gDiagGate.close(kDiagHostClosed, []() { IOSleep(1); });
+        if (oldPublished) {
+            notifyHostStoppedUnexpectedly(stoppedGen);
+            oldPublished->release();
+        }
+        AppleUSBXHCI::stop(provider);
+    }
 #if defined(QCOM_DWC3_HAS_XHCI_INTR_HOOKS)
     bool start(IOService *provider) override {
+        __atomic_store_n(&hostStopping, false, __ATOMIC_RELEASE);
         if (!AppleUSBXHCI::start(provider)) return false;
         nanoseconds_to_absolutetime(20000000ULL, &idleWindowAbs);
+        nanoseconds_to_absolutetime(50000000ULL, &dmaSnapIntervalAbs);
+        lastDmaSnapAbs = 0;
         lastActivityAbs = mach_absolute_time();
         if (gUsbMaxIntrs1) {
             __atomic_store_n(&gXhciDiag.secAttached, 0u, __ATOMIC_RELEASE);
@@ -1057,22 +1351,6 @@ public:
         __atomic_store_n(&gXhciDiag.secAttached, 1u, __ATOMIC_RELEASE);
         secondaryTimer->setTimeoutMS(4);
         return true;
-    }
-
-    void stop(IOService *provider) override {
-        __atomic_store_n(&gXhciDiag.secAttached, 0u, __ATOMIC_RELEASE);
-        if (secondaryTimer) {
-            secondaryTimer->disable();
-            secondaryTimer->cancelTimeout();
-            if (IOWorkLoop *loop = secondaryTimer->getWorkLoop()) loop->removeEventSource(secondaryTimer);
-            OSSafeReleaseNULL(secondaryTimer);
-        }
-        if (secondaryIsoSource) {
-            secondaryIsoSource->disable();
-            if (IOWorkLoop *loop = secondaryIsoSource->getWorkLoop()) loop->removeEventSource(secondaryIsoSource);
-            OSSafeReleaseNULL(secondaryIsoSource);
-        }
-        AppleUSBXHCI::stop(provider);
     }
 
     IOReturn ringDoorbell(uint32_t slot, uint32_t target) override {
@@ -1106,9 +1384,10 @@ public:
         if (result == kIOReturnSuccess) __atomic_store_n(&gXhciLastDbAbs, mach_absolute_time(), __ATOMIC_RELEASE);
         if (!slot) __atomic_fetch_add(&gXhciDiag.dbCmd, 1u, __ATOMIC_RELAXED);
         else if ((target & 0xffu) == 1u) __atomic_fetch_add(&gXhciDiag.dbEp0, 1u, __ATOMIC_RELAXED);
-        gXhciDiag.dbLastSlot = slot;
-        gXhciDiag.dbLastTarget = target;
-        gXhciDiag.dbLastRc = static_cast<uint32_t>(result);
+        else __atomic_fetch_add(&gXhciDiag.dbNonEp0, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&gXhciDiag.dbLastSlot, slot, __ATOMIC_RELAXED);
+        __atomic_store_n(&gXhciDiag.dbLastTarget, target, __ATOMIC_RELAXED);
+        __atomic_store_n(&gXhciDiag.dbLastRc, static_cast<uint32_t>(result), __ATOMIC_RELAXED);
         return result;
     }
 #endif
@@ -1146,8 +1425,13 @@ public:
                 finalVal = value & ~(1u << 16);
                 __atomic_fetch_add(&gPortU3Blocked, 1u, __ATOMIC_RELAXED);
             }
-            const uint32_t idx = __atomic_fetch_add(&gPortWriteCount, 1u, __ATOMIC_RELAXED) % 6u;
-            gPortWriteLog[idx] = {(rel == 0x420u) ? 1u : 2u, oldVal, value, finalVal};
+            if (gPortLogLock) {
+                const IOInterruptState st = IOSimpleLockLockDisableInterrupt(gPortLogLock);
+                const uint32_t idx = gPortWriteCount % 6u;
+                gPortWriteLog[idx] = {(rel == 0x420u) ? 1u : 2u, oldVal, value, finalVal};
+                gPortWriteCount = gPortWriteCount + 1u;
+                IOSimpleLockUnlockEnableInterrupt(gPortLogLock, st);
+            }
         }
         *at = finalVal;
         barrier();
@@ -1176,10 +1460,30 @@ public:
 };
 OSDefineMetaClassAndStructors(QcomDwc3Xhci, AppleUSBXHCI)
 
+static void revokePublishedHost(QcomDwc3Xhci *expected) {
+    QcomDwc3Xhci *old = nullptr;
+    if (gHostStateLock) IOLockLock(gHostStateLock);
+    if (!expected || gHost == expected) {
+        old = gHost;
+        gHost = nullptr;
+    }
+    if (gHostStateLock) IOLockUnlock(gHostStateLock);
+    if (old) old->release();
+}
+
 namespace {
 bool bringUp() {
     stage(1);
     if (!gPhyMuxLock) gPhyMuxLock = IOLockAlloc();
+    if (!gDiagSnapLock) gDiagSnapLock = IOLockAlloc();
+    if (!gHostStateLock) gHostStateLock = IOLockAlloc();
+    if (!gNubRegLock) gNubRegLock = IOLockAlloc();
+    if (!gIrqMaskLock) gIrqMaskLock = IOSimpleLockAlloc();
+    if (!gPortLogLock) gPortLogLock = IOSimpleLockAlloc();
+    if (!gDiagSnapLock || !gHostStateLock || !gNubRegLock || !gIrqMaskLock || !gPortLogLock) {
+        stage(-1);
+        return false;
+    }
     if (!mapRegion(gGcc, kGcc, 0x1f0000) || !mapRegion(gTcsrMap, kTcsr, 0x1000) || !mapRegion(gPhy, kPhy, 0x1000) ||
         !mapRegion(gScratch, kQscratch & ~0xfffull, 0x1000)) {stage(-1); return false;}
     gScratch.va += (kQscratch & 0xfff) / 4;
@@ -1223,7 +1527,6 @@ IOLock *gRoleLock;
 int gRoleWanted, gRoleApplied, gCoreRole = kRoleDevice;
 bool gForceHost;
 QcomDwc3Nub *gDeviceNub, *gHostNub;
-QcomDwc3Xhci *gHost;
 static void observeDeviceIrq(QcomDwc3Nub *nub) {
     if (!nub || nub != gDeviceNub || !gGlobals.va) return;
     if (!__atomic_load_n(&gUsbHostTracker.device_role, __ATOMIC_ACQUIRE) ||
@@ -1243,6 +1546,13 @@ void wantRole(int role) {
     if (!gRoleLock) return;
     IOLockLock(gRoleLock);
     gRoleWanted = role;
+    IOLockWakeup(gRoleLock, &gRoleWanted, false);
+    IOLockUnlock(gRoleLock);
+}
+static void notifyHostStoppedUnexpectedly(uint32_t stoppedGen) {
+    if (!gRoleLock || stoppedGen == 0u) return;
+    IOLockLock(gRoleLock);
+    __atomic_store_n(&gHostStoppedGen, stoppedGen, __ATOMIC_RELEASE);
     IOLockWakeup(gRoleLock, &gRoleWanted, false);
     IOLockUnlock(gRoleLock);
 }
@@ -1275,7 +1585,7 @@ void forceHostThread(void *seconds, wait_result_t) {
         cableChanged();
     }
 }
-void leaveRole(int role) {
+bool leaveRole(int role) {
     if (role == kRoleDevice && gController) {
         qcom_dwc3_host_tracker_set_role(&gUsbHostTracker, false);
         IOService::getResourceService()->removeProperty("AppleUSBCableType");
@@ -1283,16 +1593,28 @@ void leaveRole(int role) {
         const uint32_t before = native_usb_stats[13];
         native_usb_stats[20] = (uint32_t)gController->cable(false);
         for (unsigned i = 0; i < 200 && native_usb_stats[13] == before; ++i) IOSleep(10);
+        return true;
     } else if (role == kRoleHost && gHostNub) {
         // A removed PCI controller's path: the family stops its devices and the controller.
+        // Revoke gHost BEFORE synchronous terminate() so QcomDwc3Xhci::stop() recognizes
+        // this as an expected teardown rather than an unexpected independent stop.
         __atomic_store_n(&gHostRoleActive, false, __ATOMIC_RELEASE);
-        gHostNub->terminate(kIOServiceSynchronous);
+        closeDiag(kDiagTransitioning | kDiagHostClosed);
+        revokePublishedHost(nullptr);
+        if (!gHostNub->terminate(kIOServiceSynchronous)) {
+            gDiagGate.clearFlags(kDiagTransitioning);
+            return false;
+        }
+        QcomDwc3Nub::route(nullptr);
         gHostNub->PMstop();
         gHostNub->release();
-        gHostNub = nullptr; gHost = nullptr;
+        gHostNub = nullptr;
         gHostPortsSeen = 0; gHostHubsSeen = 0; gHostDevsSeen = 0;
-        QcomDwc3Nub::route(nullptr);
+        resetDiagSnapshots();
+        gDiagGate.clearFlags(kDiagTransitioning);
+        return true;
     }
+    return true;
 }
 void waitXhciCnrClear() {
     if (!gXhciRegs.va) return;
@@ -1362,6 +1684,7 @@ void setCoreRole(int role) {
     if (gCoreRole == role) return;
     if (role != kRoleDevice) qcom_dwc3_host_tracker_set_role(&gUsbHostTracker, false);
     __atomic_store_n(&gCoreTransitioning, 1u, __ATOMIC_RELEASE);
+    closeDiag(kDiagTransitioning | kDiagHostClosed);
     volatile uint32_t *gctl = gGlobals.va + 0x110 / 4;
     const uint32_t q = hostQuirksMask();
     const uint32_t id = gGlobals.va[0x120 / 4];
@@ -1417,6 +1740,7 @@ void setCoreRole(int role) {
     if (role == kRoleDevice) qcom_dwc3_host_tracker_set_role(&gUsbHostTracker, true);
     __atomic_store_n(&gHostRoleActive, toHost, __ATOMIC_RELEASE);
     __atomic_store_n(&gCoreTransitioning, 0u, __ATOMIC_RELEASE);
+    gDiagGate.clearFlags(kDiagTransitioning);
 }
 // qmp_combo_typec_switch_set and ps5169: the lanes follow the plug. The GPIO means something once a cable is in.
 void followOrientation(bool hostMode) {
@@ -1543,8 +1867,23 @@ static void ensureHostTreePower(QcomDwc3Xhci *host) {
     if (clsPm) gHostClassPmForced += clsPm;
 }
 
-void enterHost() {
+static QcomDwc3Xhci *retainActiveHost() {
+    QcomDwc3Xhci *host = nullptr;
+    if (gHostStateLock) IOLockLock(gHostStateLock);
+    if (gHost && !gHost->isInactive() && !__atomic_load_n(&gHost->hostStopping, __ATOMIC_ACQUIRE)) {
+        gHost->retain();
+        host = gHost;
+    }
+    if (gHostStateLock) IOLockUnlock(gHostStateLock);
+    return host;
+}
+
+QcomDwc3RoleEnterStatus enterHost(uint32_t *outSessionGen = nullptr) {
+    if (outSessionGen) *outSessionGen = 0u;
+    closeDiag(kDiagTransitioning | kDiagHostClosed);
+    resetDiagSnapshots();
     applyDwc3HostQuirks(true);
+    gDiagGate.clearFlags(kDiagTransitioning);
     __atomic_store_n(&gHostRoleActive, true, __ATOMIC_RELEASE);
     QcomDwc3Nub *nub = OSTypeAlloc(QcomDwc3Nub);
     // DWC3_XHCI_REGS_END: the host registers below the global ones.
@@ -1552,12 +1891,23 @@ void enterHost() {
     OSArray *ranges = range ? OSArray::withObjects((const OSObject **)&range, 1) : nullptr;
     OSData *zero = OSData::withBytes("\0\0\0\0", 4);
     bool done = false;
+    bool nubAttached = false;
+    QcomDwc3Xhci *startedHost = nullptr;
+    auto runPmStep = [](QcomDwc3Xhci *h, auto &&fn) -> bool {
+        QcomDwc3IrqGate::EnterGuard pmGuard(h->pmGate);
+        if (!pmGuard.entered || h->isInactive() || __atomic_load_n(&h->hostStopping, __ATOMIC_ACQUIRE)) {
+            return false;
+        }
+        fn();
+        return !h->isInactive() && !__atomic_load_n(&h->hostStopping, __ATOMIC_ACQUIRE);
+    };
     if (nub && nub->init() && ranges && zero) {
         nub->setDeviceMemory(ranges);
         nub->setName("usb-host0");
         nub->setProperty("bus-number", zero);
         nub->setProperty("kUSBWakeExtraCurrentLimit", 1000ULL, 32);
         if (nub->attach(IOService::getPlatform())) {
+            nubAttached = true;
             attachNubPower(nub);
             nub->registerService();
             QcomDwc3Nub::route(nub);
@@ -1566,30 +1916,106 @@ void enterHost() {
                 done = host->start(nub);
                 if (!done) host->detach(nub);
                 else {
-                    gHost = host;
-                    host->makeUsable();
-                    (void)host->changePowerStateTo(3);
-                    (void)host->changePowerStateToPriv(3);
-                    for (unsigned w = 0; w < 15 && host->getPowerState() < 3; ++w) IOSleep(10);
-                    if (host->getPowerState() < 3) {
-                        (void)host->powerStateWillChangeTo(kIOPMPowerOn, 3, host);
-                        (void)host->setPowerState(3, host);
-                        (void)host->powerStateDidChangeTo(kIOPMPowerOn, 3, host);
-                        ++gHostPowerForced;
+                    QcomDwc3Xhci *staleHost = nullptr;
+                    bool published = false;
+                    if (gHostStateLock) IOLockLock(gHostStateLock);
+                    if (!host->isInactive() && !__atomic_load_n(&host->hostStopping, __ATOMIC_ACQUIRE)) {
+                        staleHost = gHost;
+                        if (++gHostSessionGen == 0u) gHostSessionGen = 1u;
+                        host->sessionGen = gHostSessionGen;
+                        host->pmGate.open();
+                        host->retain();
+                        gHost = host;
+                        published = true;
                     }
-                    IOSleep(100);
-                    ensureHostTreePower(host);
+                    if (gHostStateLock) IOLockUnlock(gHostStateLock);
+                    if (staleHost) staleHost->release();
+                    if (!published) {
+                        done = false;
+                    } else {
+                        bool pmAlive = runPmStep(host, [&]() {
+                            host->makeUsable();
+                            (void)host->changePowerStateTo(3);
+                            (void)host->changePowerStateToPriv(3);
+                        });
+                        unsigned long pstate = 0;
+                        for (unsigned w = 0; pmAlive && w < 15; ++w) {
+                            pmAlive = runPmStep(host, [&]() { pstate = host->getPowerState(); });
+                            if (!pmAlive || pstate >= 3) break;
+                            IOSleep(10);
+                        }
+                        if (pmAlive) {
+                            pmAlive = runPmStep(host, [&]() {
+                                if (host->getPowerState() < 3) {
+                                    (void)host->powerStateWillChangeTo(kIOPMPowerOn, 3, host);
+                                    (void)host->setPowerState(3, host);
+                                    (void)host->powerStateDidChangeTo(kIOPMPowerOn, 3, host);
+                                    ++gHostPowerForced;
+                                }
+                            });
+                        }
+                        if (pmAlive) {
+                            IOSleep(100);
+                            pmAlive = runPmStep(host, [&]() { ensureHostTreePower(host); });
+                        }
+                        if (pmAlive) {
+                            startedHost = host;
+                            startedHost->retain();
+                        } else {
+                            done = false;
+                        }
+                    }
                 }
             }
             OSSafeReleaseNULL(host);
         }
     }
+    uint32_t startedGen = 0u;
+    if (done && startedHost) {
+        bool stillActive = false;
+        if (gHostStateLock) IOLockLock(gHostStateLock);
+        if (gHost == startedHost && !startedHost->isInactive() &&
+            !__atomic_load_n(&startedHost->hostStopping, __ATOMIC_ACQUIRE)) {
+            gHostNub = nub;
+            gDiagGate.clearFlags(kDiagHostClosed);
+            startedGen = startedHost->sessionGen;
+            stillActive = true;
+        }
+        if (gHostStateLock) IOLockUnlock(gHostStateLock);
+        if (!stillActive) {
+            revokePublishedHost(startedHost);
+            done = false;
+        }
+    }
+    OSSafeReleaseNULL(startedHost);
     native_usb_stats[46] = (native_usb_stats[46] & 0xffff0000u) | (done ? 1u : 2u);
     OSSafeReleaseNULL(ranges); OSSafeReleaseNULL(range); OSSafeReleaseNULL(zero);
-    if (done) gHostNub = nub;
-    else if (nub) {QcomDwc3Nub::route(nullptr); nub->terminate(kIOServiceSynchronous); nub->PMstop(); nub->release();}
+    if (done) {
+        if (outSessionGen) *outSessionGen = startedGen;
+        return QcomDwc3RoleEnterStatus::kOk;
+    } else {
+        __atomic_store_n(&gHostRoleActive, false, __ATOMIC_RELEASE);
+        revokePublishedHost(nullptr);
+        if (nub) {
+            QcomDwc3Nub::route(nullptr);
+            if (!nubAttached) {
+                nub->release();
+            } else if (nub->terminate(kIOServiceSynchronous)) {
+                nub->PMstop();
+                nub->release();
+                resetDiagSnapshots();
+            } else {
+                // Retain ownership in gHostNub so roleThread retries leaveRole(kRoleHost)
+                // until terminate() succeeds instead of leaking or racing a role switch.
+                gHostNub = nub;
+                return QcomDwc3RoleEnterStatus::kTeardownPending;
+            }
+        }
+        return QcomDwc3RoleEnterStatus::kStartFailed;
+    }
 }
-void enterRole(int role) {
+QcomDwc3RoleEnterStatus enterRole(int role, uint32_t *outHostSessionGen = nullptr) {
+    if (outHostSessionGen) *outHostSessionGen = 0u;
     if (role == kRoleNone) {
         qcom_dwc3_host_tracker_set_role(&gUsbHostTracker, false);
         if (gRetimerReady && !__atomic_load_n(&gDpModeActive, __ATOMIC_ACQUIRE)) {
@@ -1599,31 +2025,48 @@ void enterRole(int role) {
             }
             if (gPhyMuxLock) IOLockUnlock(gPhyMuxLock);
         }
-        return;
+        return QcomDwc3RoleEnterStatus::kOk;
     }
     followOrientation(role == kRoleHost);
     setCoreRole(role);
     if (role == kRoleHost) {
         vbusOverride(false);
-        enterHost();
+        return enterHost(outHostSessionGen);
     } else {
-        if (!gController) return;
+        if (!gController) return QcomDwc3RoleEnterStatus::kOk;
         qcom_dwc3_host_tracker_set_role(&gUsbHostTracker, true);
         QcomDwc3Nub::route(gDeviceNub);
         // A USB host on the cable: lockdownd's launch event, then the family goes on the bus when configd's description arrives.
         IOService::getResourceService()->setProperty("AppleUSBCableType", "USBHost");
         native_usb_stats[20] = (uint32_t)gController->cable(true);
+        return QcomDwc3RoleEnterStatus::kOk;
     }
 }
 void hostStats() {
     if (gCoreRole != kRoleHost) return;
-    if (gHost) ensureHostTreePower(gHost);
-    const uint32_t cap = gXhciRegs.va[0];
-    const volatile uint32_t *op = gXhciRegs.va + (cap & 0xffu) / 4;
-    native_usb_stats[47] = op[0]; native_usb_stats[48] = op[1];
-    native_usb_stats[49] = op[0x400 / 4]; native_usb_stats[50] = op[0x410 / 4];
-    native_usb_stats[51] = gXhciRegs.va[1];
-    if (gHost) native_usb_stats[46] = (native_usb_stats[46] & 0xffff00ffu) | (uint32_t)gHost->getPowerState() << 8;
+    QcomDwc3Xhci *host = retainActiveHost();
+    if (!host) return;
+    {
+        QcomDwc3IrqGate::EnterGuard pmGuard(host->pmGate);
+        if (!pmGuard.entered || host->isInactive() || __atomic_load_n(&host->hostStopping, __ATOMIC_ACQUIRE)) {
+            OSSafeReleaseNULL(host);
+            return;
+        }
+        ensureHostTreePower(host);
+        native_usb_stats[46] = (native_usb_stats[46] & 0xffff00ffu) | (uint32_t)host->getPowerState() << 8;
+    }
+    {
+        DiagReaderGuard diagGuard;
+        if (diagGuard.hostReadable && gXhciRegs.va && !host->isInactive() &&
+            !__atomic_load_n(&host->hostStopping, __ATOMIC_ACQUIRE)) {
+            const uint32_t cap = gXhciRegs.va[0];
+            const volatile uint32_t *op = gXhciRegs.va + (cap & 0xffu) / 4;
+            native_usb_stats[47] = op[0]; native_usb_stats[48] = op[1];
+            native_usb_stats[49] = op[0x400 / 4]; native_usb_stats[50] = op[0x410 / 4];
+            native_usb_stats[51] = gXhciRegs.va[1];
+        }
+    }
+    OSSafeReleaseNULL(host);
     // What the system's stack enumerated: how many devices now, the last one's vendor and product (kept after it leaves).
     OSDictionary *match = IOService::serviceMatching("IOUSBHostDevice");
     OSIterator *devices = match ? IOService::getMatchingServices(match) : nullptr;
@@ -1639,9 +2082,15 @@ void hostStats() {
     OSSafeReleaseNULL(devices); OSSafeReleaseNULL(match);
 }
 void roleThread(void *, wait_result_t) {
+    QcomDwc3RoleRetryState retryState;
+    uint32_t activeHostGen = 0u;
     for (;;) {
         IOLockLock(gRoleLock);
-        while (gRoleWanted == gRoleApplied) {
+        auto hostStoppedNow = [&]() -> bool {
+            return gRoleApplied == kRoleHost && activeHostGen != 0u &&
+                   __atomic_load_n(&gHostStoppedGen, __ATOMIC_ACQUIRE) == activeHostGen;
+        };
+        while (!retryState.hasPendingWork() && !hostStoppedNow() && gRoleWanted == gRoleApplied) {
             if (gRoleApplied != kRoleHost) IOLockSleep(gRoleLock, &gRoleWanted, THREAD_UNINT);
             else {
                 uint64_t deadline;
@@ -1653,11 +2102,40 @@ void roleThread(void *, wait_result_t) {
             }
         }
         const int role = gRoleWanted;
+        if (hostStoppedNow()) __atomic_store_n(&gHostStoppedGen, 0u, __ATOMIC_RELEASE);
         IOLockUnlock(gRoleLock);
         if (role == kRoleHost) gDeviceStackAllowed = false;
-        leaveRole(gRoleApplied);
+        if (!leaveRole(gRoleApplied)) {
+            const uint32_t delayMs = retryState.recordFailure(true);
+            if (retryState.shouldLog()) {
+                IOLog("qcom-dwc3: host nub teardown failed (attempt #%u); retrying in %u ms\n", retryState.failures, delayMs);
+            }
+            IOSleep(delayMs);
+            continue;
+        }
+        activeHostGen = 0u;
         gRoleApplied = kRoleNone;
-        enterRole(role);
+        uint32_t enteredHostGen = 0u;
+        const QcomDwc3RoleEnterStatus enterStatus = enterRole(role, &enteredHostGen);
+        if (enterStatus == QcomDwc3RoleEnterStatus::kTeardownPending) {
+            gRoleApplied = kRoleHost;
+            const uint32_t delayMs = retryState.recordFailure(true);
+            if (retryState.shouldLog()) {
+                IOLog("qcom-dwc3: host nub termination failed after startup failure (attempt #%u); retrying in %u ms\n", retryState.failures, delayMs);
+            }
+            IOSleep(delayMs);
+            continue;
+        }
+        if (enterStatus == QcomDwc3RoleEnterStatus::kStartFailed) {
+            const uint32_t delayMs = retryState.recordFailure(false);
+            if (retryState.shouldLog()) {
+                IOLog("qcom-dwc3: host start failed (attempt #%u); retrying in %u ms\n", retryState.failures, delayMs);
+            }
+            IOSleep(delayMs);
+            continue;
+        }
+        retryState.reset();
+        activeHostGen = (role == kRoleHost) ? enteredHostGen : 0u;
         gRoleApplied = role;
         native_usb_stats[44] = (uint32_t)role | (uint32_t)gRoleWanted << 8 | (uint32_t)gCoreRole << 16;
         native_usb_stats[45] = native_usb_stats[45] + 1;
@@ -1716,8 +2194,9 @@ extern "C" int qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse) 
     return ok ? 0 : -5;
 }
 extern "C" void qcom_dwc3_host_load(int result) {native_usb_stats[46] = (uint32_t)result << 16;}
-extern "C" bool qcom_dwc3_usb_host_attached(void) {
-    const bool canReadRegs = gGlobals.va != nullptr &&
+static bool usbHostAttachedGuarded(bool coreReadable) {
+    const bool canReadRegs = coreReadable &&
+                             gGlobals.va != nullptr &&
                              !__atomic_load_n(&gCoreTransitioning, __ATOMIC_ACQUIRE) &&
                              !__atomic_load_n(&gHostRoleActive, __ATOMIC_ACQUIRE) &&
                              __atomic_load_n(&gCoreRole, __ATOMIC_ACQUIRE) == kRoleDevice &&
@@ -1732,6 +2211,10 @@ extern "C" bool qcom_dwc3_usb_host_attached(void) {
     }
     return qcom_dwc3_host_tracker_attached(&gUsbHostTracker, &gUcsi, canReadRegs,
                                            dcfg, dctl, dsts, dalepena);
+}
+extern "C" bool qcom_dwc3_usb_host_attached(void) {
+    DiagReaderGuard diagGuard;
+    return usbHostAttachedGuarded(diagGuard.coreReadable);
 }
 // The USB-C owner on the PMIC channel; the board's battery service owns the channel and its work loop, and calls these there.
 extern "C" uint32_t qcom_ucsi_start(uint8_t *out) {
@@ -1783,15 +2266,20 @@ extern "C" void qcom_dwc3_diag(bool cycle) {
     if (!mapRegion(window, kAppleWindow, 0x1000) || !gSmmu.va) return;
     const uint32_t pages = gSmmuPages, bank = gSmmuBank;
     for (uint32_t tick = 0;; ++tick) {
-        const uint32_t ltssm = window.va[0x164 / 4];
-        native_usb_stats[36] = native_usb_stats[36] | 1u << ((ltssm >> 22) & 15u);
-        native_usb_stats[37] = ltssm;
-        if (!(tick % 400)) {
-            native_usb_stats[22] = window.va[0x100 / 4]; native_usb_stats[23] = window.va[0x104 / 4]; native_usb_stats[24] = window.va[0x11c / 4];
-            native_usb_stats[25] = gSmmu.va[0x48 / 4];
-            native_usb_stats[26] = window.va[0x70c / 4]; native_usb_stats[27] = window.va[0x720 / 4]; native_usb_stats[28] = window.va[0x40c / 4];
-            native_usb_stats[29] = window.va[0x80c / 4]; native_usb_stats[30] = gSmmu.va[(pages + bank) * 1024 + 0x58 / 4]; native_usb_stats[31] = window.va[0x408 / 4];
-            native_usb_stats[38] = window.va[0x2c0 / 4];
+        {
+            DiagReaderGuard diagGuard;
+            if (diagGuard.coreReadable && !__atomic_load_n(&gCoreTransitioning, __ATOMIC_ACQUIRE)) {
+                const uint32_t ltssm = window.va[0x164 / 4];
+                native_usb_stats[36] = native_usb_stats[36] | 1u << ((ltssm >> 22) & 15u);
+                native_usb_stats[37] = ltssm;
+                if (!(tick % 400)) {
+                    native_usb_stats[22] = window.va[0x100 / 4]; native_usb_stats[23] = window.va[0x104 / 4]; native_usb_stats[24] = window.va[0x11c / 4];
+                    native_usb_stats[25] = gSmmu.va[0x48 / 4];
+                    native_usb_stats[26] = window.va[0x70c / 4]; native_usb_stats[27] = window.va[0x720 / 4]; native_usb_stats[28] = window.va[0x40c / 4];
+                    native_usb_stats[29] = window.va[0x80c / 4]; native_usb_stats[30] = gSmmu.va[(pages + bank) * 1024 + 0x58 / 4]; native_usb_stats[31] = window.va[0x408 / 4];
+                    native_usb_stats[38] = window.va[0x2c0 / 4];
+                }
+            }
         }
         if (cycle && tick == 16000) {wantRole(kRoleNone); native_usb_stats[39] = 1;}
         if (cycle && tick == 18000) {wantRole(kRoleDevice); native_usb_stats[39] = 2;}
@@ -1847,7 +2335,7 @@ extern "C" void qcom_dwc3_publish(void) {
         stage(11);
         gController = controller;
         gDeviceNub = nub;
-        gActiveNub = nub;
+        QcomDwc3Nub::route(nub);
         // The core stays in the device role until a role asks otherwise: the controller's reset set it.
         thread_t thread = nullptr;
         // usb-host=<seconds>: the host role that long after this point, whatever is on the cable, to bring the controller up with nothing
@@ -1877,12 +2365,20 @@ extern "C" size_t qcom_dwc3_format_diag(char *out, size_t cap) {
         va_end(ap);
         if (n > 0) pos = (static_cast<size_t>(n) < cap - pos) ? pos + static_cast<size_t>(n) : cap - 1;
     };
-    const bool transitioning = __atomic_load_n(&gCoreTransitioning, __ATOMIC_ACQUIRE) != 0;
-    const bool hostActive = __atomic_load_n(&gHostRoleActive, __ATOMIC_ACQUIRE);
+    DiagReaderGuard diagReaderGuard;
+    const bool transitioning = !diagReaderGuard.coreReadable ||
+                               (__atomic_load_n(&gCoreTransitioning, __ATOMIC_ACQUIRE) != 0);
+    const bool hostActive = diagReaderGuard.hostReadable &&
+                            __atomic_load_n(&gHostRoleActive, __ATOMIC_ACQUIRE);
 #if defined(QCOM_DWC3_HAS_XHCI_INTR_HOOKS)
     const unsigned hookOn = 1u;
 #else
     const unsigned hookOn = 0u;
+#endif
+#if defined(QCOM_DWC3_HAS_XHCI_INTR_HOOKS) && defined(QCOM_DWC3_HAS_XHCI_ISO_FILTER)
+    const unsigned isoFltHookOn = 1u;
+#else
+    const unsigned isoFltHookOn = 0u;
 #endif
     append("usb: stage=%d id=%x hw=%x/%x/%x gdsc=%x/%x smmu=%x rep=%x rails=%x vbus_ovr=%x irqs=%u pwr=%u/%u\n",
            (int)native_usb_stats[0], native_usb_stats[1], native_usb_stats[2], native_usb_stats[3], native_usb_stats[4],
@@ -1905,7 +2401,7 @@ extern "C" size_t qcom_dwc3_format_diag(char *out, size_t cap) {
            __atomic_load_n(&gDpModeActive, __ATOMIC_ACQUIRE) ? 1u : 0u,
            __atomic_load_n(&gDpFourLane, __ATOMIC_ACQUIRE) ? 1u : 0u,
            __atomic_load_n(&gDpReverse, __ATOMIC_ACQUIRE) ? 1u : 0u,
-           qcom_dwc3_usb_host_attached() ? 1u : 0u);
+           usbHostAttachedGuarded(!transitioning) ? 1u : 0u);
     if (gGlobals.va && !transitioning) {
         append("dwc3: ver=%x type=%x gsbus=%x/%x gctl=%x gsts=%x guctl1=%x guctl=%x guctl2=%x guctl3=%x u2phy=%x u3pipe=%x lluctl=%x gfladj=%x ltssm=%x\n",
                gGlobals.va[0x1a0 / 4], gGlobals.va[0x1a4 / 4],
@@ -1929,10 +2425,33 @@ extern "C" size_t qcom_dwc3_format_diag(char *out, size_t cap) {
                gSmmuIdr2, gSmmuTcr2);
     }
     append("sec: hook=%u att=%u mi1=%u polls=%u fast=%u drain=%u prog=%u skip=%u n_iman=%x n_erdp=%llx->%llx i_iman=%x i_erdp=%llx->%llx db=%u/%u last=%u/%x rc=%x\n",
-           hookOn, gXhciDiag.secAttached, gUsbMaxIntrs1 ? 1u : 0u, gXhciDiag.secPolls, gXhciDiag.secFastPolls, gXhciDiag.secDrains, gXhciDiag.secProgress, gXhciDiag.secSkip,
-           gXhciDiag.normIman, (unsigned long long)gXhciDiag.normBefore, (unsigned long long)gXhciDiag.normAfter,
-           gXhciDiag.isoIman, (unsigned long long)gXhciDiag.isoBefore, (unsigned long long)gXhciDiag.isoAfter,
-           gXhciDiag.dbCmd, gXhciDiag.dbEp0, gXhciDiag.dbLastSlot, gXhciDiag.dbLastTarget, gXhciDiag.dbLastRc);
+           hookOn,
+           __atomic_load_n(&gXhciDiag.secAttached, __ATOMIC_RELAXED),
+           gUsbMaxIntrs1 ? 1u : 0u,
+           __atomic_load_n(&gXhciDiag.secPolls, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.secFastPolls, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.secDrains, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.secProgress, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.secSkip, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.normIman, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&gXhciDiag.normBefore, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&gXhciDiag.normAfter, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.isoIman, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&gXhciDiag.isoBefore, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&gXhciDiag.isoAfter, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.dbCmd, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.dbEp0, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.dbLastSlot, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.dbLastTarget, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.dbLastRc, __ATOMIC_RELAXED));
+    append("iso: flt_hook=%u flt=%u(unavail=%u) act=%u drain=%u prog=%u dbn=%u\n",
+           isoFltHookOn,
+           __atomic_load_n(&gXhciDiag.isoFilterCalls, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.isoFilterUnavail, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.isoActionCalls, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.isoDrains, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.isoProgress, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.dbNonEp0, __ATOMIC_RELAXED));
     if (hostActive && !transitioning && gXhciRegs.va) {
         const uint32_t capLen = gXhciRegs.va[0] & 0xffu;
         const uint32_t hcs1 = gXhciRegs.va[1];
@@ -1940,9 +2459,10 @@ extern "C" size_t qcom_dwc3_format_diag(char *out, size_t cap) {
         const uint32_t dboff = gXhciRegs.va[0x14 / 4] & ~3u;
         const uint32_t rtsoff = gXhciRegs.va[0x18 / 4] & ~0x1fu;
         const uint32_t maxIntrs = (hcs1 >> 8) & 0x7ffu;
-        append("xhci: cap=%x hcs1=%x(slots=%u,intrs=%u,ports=%u) hcc1=%x db=%x rts=%x dev=%u last=%x\n",
+        const uint32_t mfindex = (rtsoff >= 0x20u && rtsoff <= 0x8000u - 4u) ? (gXhciRegs.va[rtsoff / 4] & 0x3fffu) : 0xffffffffu;
+        append("xhci: cap=%x hcs1=%x(slots=%u,intrs=%u,ports=%u) hcc1=%x db=%x rts=%x mf=%x dev=%u last=%x\n",
                gXhciRegs.va[0], hcs1, hcs1 & 0xffu, maxIntrs, (hcs1 >> 24) & 0xffu,
-               hcc1, dboff, rtsoff, native_usb_stats[52], native_usb_stats[53]);
+               hcc1, dboff, rtsoff, mfindex, native_usb_stats[52], native_usb_stats[53]);
         if (capLen >= 0x20 && capLen <= 0x100 && !(capLen & 3u)) {
             const volatile uint32_t *op = gXhciRegs.va + capLen / 4;
             const uint64_t crcr = readReg64LoHi(op + 0x18 / 4);
@@ -1950,34 +2470,55 @@ extern "C" size_t qcom_dwc3_format_diag(char *out, size_t cap) {
             append("op: cmd=%x sts=%x pg=%x crcr=%llx dcbaap=%llx p1=%x p2=%x\n",
                    op[0], op[1], op[2], (unsigned long long)crcr, (unsigned long long)dcbaap,
                    op[0x400 / 4], op[0x410 / 4]);
-            const uint32_t pwTotal = __atomic_load_n(&gPortWriteCount, __ATOMIC_RELAXED);
+            uint32_t pwTotal = 0u;
+            PortWriteEntry pwSnap[6] = {};
+            if (gPortLogLock) {
+                const IOInterruptState st = IOSimpleLockLockDisableInterrupt(gPortLogLock);
+                pwTotal = gPortWriteCount;
+                if (pwTotal) {
+                    const uint32_t show = pwTotal < 6u ? pwTotal : 6u;
+                    const uint32_t start = pwTotal - show;
+                    for (uint32_t k = 0; k < show; ++k) {
+                        pwSnap[k] = gPortWriteLog[(start + k) % 6u];
+                    }
+                }
+                IOSimpleLockUnlockEnableInterrupt(gPortLogLock, st);
+            }
             if (pwTotal) {
                 const uint32_t show = pwTotal < 6u ? pwTotal : 6u;
-                const uint32_t start = pwTotal - show;
                 append("pw(%u):", pwTotal);
                 for (uint32_t k = 0; k < show; ++k) {
-                    const PortWriteEntry &e = gPortWriteLog[(start + k) % 6u];
+                    const PortWriteEntry &e = pwSnap[k];
                     append(" p%u:%x->%x(%x)", e.port, e.oldVal, e.reqVal, e.finalVal);
                 }
                 append("\n");
             }
-            const uint64_t dcbaaBase = dcbaap & ~63ull;
-            uint32_t ptrWords[4];
-            if (dcbaaBase && readDmaWords(dcbaaBase + 8u, ptrWords)) {
-                const uint64_t devCtx = static_cast<uint64_t>(ptrWords[0]) | (static_cast<uint64_t>(ptrWords[1]) << 32);
-                const uint32_t stride = (hcc1 & (1u << 2)) ? 64u : 32u;
-                uint32_t ep0[4];
-                if (devCtx && !(devCtx & 63u) && readDmaWords(devCtx + stride, ep0)) {
-                    const uint64_t deq = (static_cast<uint64_t>(ep0[2]) & ~15ull) | (static_cast<uint64_t>(ep0[3]) << 32);
-                    append("ep0: st=%u type=%u mps=%u cerr=%u deq=%llx\n",
-                           ep0[0] & 7u, (ep0[1] >> 3) & 7u, ep0[1] >> 16, (ep0[1] >> 1) & 3u, (unsigned long long)deq);
-                }
-            }
+        }
+        uint32_t lastIr1Idx = 0u;
+        uint32_t lastIr1Ev[4] = {};
+        XhciDmaSnap dmaSnap = {};
+        XhciFailSnap preFail = {}, firstFail = {}, lastFail = {}, stuckEp0 = {};
+        if (gDiagSnapLock) {
+            IOLockLock(gDiagSnapLock);
+            lastIr1Idx = gLastIr1Idx;
+            memcpy(lastIr1Ev, gLastIr1Event, sizeof lastIr1Ev);
+            dmaSnap = gLastDmaSnap;
+            preFail = gPreFail;
+            firstFail = gFirstFail;
+            lastFail = gLastFail;
+            stuckEp0 = gStuckEp0;
+            IOLockUnlock(gDiagSnapLock);
+        }
+        if (dmaSnap.haveEp0) {
+            const uint64_t deq = (static_cast<uint64_t>(dmaSnap.ep0[2]) & ~15ull) | (static_cast<uint64_t>(dmaSnap.ep0[3]) << 32);
+            append("ep0: st=%u type=%u mps=%u cerr=%u deq=%llx\n",
+                   dmaSnap.ep0[0] & 7u, (dmaSnap.ep0[1] >> 3) & 7u, dmaSnap.ep0[1] >> 16, (dmaSnap.ep0[1] >> 1) & 3u,
+                   (unsigned long long)deq);
         }
         append("ev1: idx=%u type=%u slot=%u ep=%u cc=%u len=%u w=%x/%x/%x/%x\n",
-               gLastIr1Idx, (gLastIr1Event[3] >> 10) & 63u, gLastIr1Event[3] >> 24,
-               (gLastIr1Event[3] >> 16) & 31u, gLastIr1Event[2] >> 24, gLastIr1Event[2] & 0xffffffu,
-               gLastIr1Event[0], gLastIr1Event[1], gLastIr1Event[2], gLastIr1Event[3]);
+               lastIr1Idx, (lastIr1Ev[3] >> 10) & 63u, lastIr1Ev[3] >> 24,
+               (lastIr1Ev[3] >> 16) & 31u, lastIr1Ev[2] >> 24, lastIr1Ev[2] & 0xffffffu,
+               lastIr1Ev[0], lastIr1Ev[1], lastIr1Ev[2], lastIr1Ev[3]);
         auto appendFail = [&](const char *tag, const XhciFailSnap &f) {
             if (!f.count) return;
             append("%s: c=%u i=%u cc=%u l=%u p=%x/%x ev=%x/%x/%x/%x t0=%u:%x/%x/%x/%x t1=%u:%x/%x/%x/%x t2=%u:%x/%x/%x/%x sl=%u:%x/%x/%x/%x e0=%u:%x/%x/%x/%x\n",
@@ -1989,59 +2530,30 @@ extern "C" size_t qcom_dwc3_format_diag(char *out, size_t cap) {
                    f.haveSlot, f.slot[0], f.slot[1], f.slot[2], f.slot[3],
                    f.haveEp0, f.ep0[0], f.ep0[1], f.ep0[2], f.ep0[3]);
         };
-        appendFail("pf1", gPreFail);
-        appendFail("ff1", gFirstFail);
-        if (gLastFail.count > 1u) appendFail("lf1", gLastFail);
-        appendFail("st1", gStuckEp0);
-        if (rtsoff >= 0x20 && rtsoff + 0x80u <= 0x8000u) {
-            const volatile uint32_t *ir0 = gXhciRegs.va + (rtsoff + 0x20u) / 4;
-            uint32_t ev0Idx = 0, ev0[4] = {};
-            if (readRingLastEvent(ir0, ev0Idx, ev0)) {
-                append("ev0: idx=%u type=%u slot=%u cc=%u w=%x/%x/%x/%x\n",
-                       ev0Idx, (ev0[3] >> 10) & 63u, ev0[3] >> 24, ev0[2] >> 24,
-                       ev0[0], ev0[1], ev0[2], ev0[3]);
-            }
-            if ((ir0[2] & 0xffffu) >= 1u) {
-                uint32_t seg[4];
-                if (readDmaWords(readReg64LoHi(ir0 + 4) & ~63ull, seg)) {
-                    const uint64_t base = static_cast<uint64_t>(seg[0]) | (static_cast<uint64_t>(seg[1]) << 32);
-                    const uint32_t len = seg[2] & 0xffffu;
-                    const uint64_t erdp = readReg64LoHi(ir0 + 6) & ~15ull;
-                    if (base && len >= 16u && len <= 4096u && erdp >= base && erdp - base < 16ull * len) {
-                        const uint32_t endIdx = static_cast<uint32_t>((erdp - base) / 16u);
-                        uint32_t foundIdx[4] = {};
-                        uint32_t foundEv[4][4] = {};
-                        uint32_t foundCount = 0u;
-                        const uint32_t scanMax = len < 64u ? len : 64u;
-                        for (uint32_t step = 1u; step <= scanMax && foundCount < 4u; ++step) {
-                            const uint32_t idx = (endIdx + len - step) % len;
-                            uint32_t ev[4];
-                            if (!readDmaWords(base + 16ull * idx, ev)) continue;
-                            const uint32_t t = (ev[3] >> 10) & 63u;
-                            if (t == 0u || t == 39u) continue;  // skip empty slots & MFINDEX Wrap events
-                            foundIdx[foundCount] = idx;
-                            memcpy(foundEv[foundCount], ev, 16);
-                            ++foundCount;
-                        }
-                        for (uint32_t k = 0; k < foundCount; ++k) {
-                            const uint32_t rev = foundCount - 1u - k;
-                            const uint32_t idx = foundIdx[rev];
-                            const uint32_t *ev = foundEv[rev];
-                            uint32_t ctrb[4] = {};
-                            const uint32_t t = (ev[3] >> 10) & 63u;
-                            uint8_t haveC = 0u;
-                            if (t == 33u) {
-                                const uint64_t cpa = static_cast<uint64_t>(ev[0]) | (static_cast<uint64_t>(ev[1]) << 32);
-                                if (readDmaWords(cpa, ctrb)) haveC = 1u;
-                            }
-                            append("c%u: i=%u t=%u s=%u cc=%u ev=%x/%x/%x/%x cmd=%u:%x/%x/%x/%x\n",
-                                   k, idx, t, ev[3] >> 24, ev[2] >> 24,
-                                   ev[0], ev[1], ev[2], ev[3],
-                                   haveC, ctrb[0], ctrb[1], ctrb[2], ctrb[3]);
-                        }
-                    }
-                }
-            }
+        appendFail("pf1", preFail);
+        appendFail("ff1", firstFail);
+        if (lastFail.count > 1u) appendFail("lf1", lastFail);
+        appendFail("st1", stuckEp0);
+        if (dmaSnap.haveEv0) {
+            append("ev0: idx=%u type=%u slot=%u cc=%u w=%x/%x/%x/%x\n",
+                   dmaSnap.ev0Idx, (dmaSnap.ev0[3] >> 10) & 63u, dmaSnap.ev0[3] >> 24, dmaSnap.ev0[2] >> 24,
+                   dmaSnap.ev0[0], dmaSnap.ev0[1], dmaSnap.ev0[2], dmaSnap.ev0[3]);
+        }
+        if (dmaSnap.haveEv2) {
+            append("ev2: idx=%u type=%u slot=%u ep=%u cc=%u len=%u w=%x/%x/%x/%x\n",
+                   dmaSnap.ev2Idx, (dmaSnap.ev2[3] >> 10) & 63u, dmaSnap.ev2[3] >> 24,
+                   (dmaSnap.ev2[3] >> 16) & 31u, dmaSnap.ev2[2] >> 24, dmaSnap.ev2[2] & 0xffffffu,
+                   dmaSnap.ev2[0], dmaSnap.ev2[1], dmaSnap.ev2[2], dmaSnap.ev2[3]);
+        }
+        for (uint32_t k = 0u; k < dmaSnap.cmdCount && k < 4u; ++k) {
+            const uint32_t *ev = dmaSnap.cmdEv[k];
+            const uint32_t *ctrb = dmaSnap.cmdTrb[k];
+            append("c%u: i=%u t=%u s=%u cc=%u ev=%x/%x/%x/%x cmd=%u:%x/%x/%x/%x\n",
+                   k, dmaSnap.cmdIdx[k], (ev[3] >> 10) & 63u, ev[3] >> 24, ev[2] >> 24,
+                   ev[0], ev[1], ev[2], ev[3],
+                   dmaSnap.cmdHaveTrb[k], ctrb[0], ctrb[1], ctrb[2], ctrb[3]);
+        }
+        if (rtsoff >= 0x20u && rtsoff <= 0x8000u - 0x80u) {
             for (unsigned i = 0; i < 3 && i < maxIntrs; ++i) {
                 const uint32_t off = rtsoff + 0x20u + i * 0x20u;
                 if (off + 0x20u > 0x8000u) break;

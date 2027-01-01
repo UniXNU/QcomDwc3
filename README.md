@@ -14,7 +14,7 @@ UCSI reports the cable partner: a host selects device mode and a peripheral sele
 
 In host mode the device stack asks for no power. The xHCI subclass keeps the controller on while its ports are idle, and the role thread keeps the ports, hubs, devices and class drivers below it on.
 
-SM8550 routes one interrupt line to interrupter 0. The subclass services interrupters 1 and 2 from a timer on the controller's work loop: every 100 us for 20 ms after a doorbell or an event, otherwise every 4 ms. This needs `isochronousInterrupt`, `ioInterrupt` and `ringDoorbell` in the board's `AppleUSBXHCI` class layout; without them the driver builds but transfers on those interrupters do not complete.
+SM8550 routes one interrupt line to interrupter 0. The subclass services interrupters 1 and 2 from a timer on the controller's work loop: every 100 us for 20 ms after a doorbell or an event, otherwise every 4 ms. This needs `isochronousFilterInterrupt`, `isochronousInterrupt`, `ioInterrupt` and `ringDoorbell` in the board's `AppleUSBXHCI` class layout (board build scripts for macOS 26C5035r validate all four fail-closed). Without `isochronousInterrupt`/`ioInterrupt`/`ringDoorbell`, secondary interrupter polling is not built; without `isochronousFilterInterrupt`, normal interrupter 1 still runs while isochronous transfers on interrupter 2 do not complete.
 
 ## Interfaces
 
